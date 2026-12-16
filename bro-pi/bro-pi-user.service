@@ -1,0 +1,16 @@
+[Unit]
+Description=Bro Pi Voice-First Primary Agent (24/7)
+After=pipewire.service wireplumber.service bluetooth.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/tony/bro-pi
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/tony/bro-pi/.venv/bin/python /home/tony/bro-pi/voice_agent.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

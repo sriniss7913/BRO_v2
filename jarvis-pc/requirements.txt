@@ -1,0 +1,41 @@
+# Core AI SDK
+google-genai>=1.0.0
+python-dotenv>=1.0.1
+pydantic>=2.7.0
+PyYAML>=6.0.1
+
+# Voice & Audio Pipeline
+sounddevice>=0.4.7
+numpy>=1.26.4
+edge-tts>=6.1.12
+miniaudio>=1.61
+# Optional offline wake word:
+#openwakeword
+
+# FastMCP Server & HTTP Transport
+mcp>=1.2.0
+starlette>=0.38.0
+uvicorn>=0.30.0
+httpx>=0.27.0
+
+# Windows PC Automation, Vision & Media
+mss>=9.0.1
+Pillow>=10.3.0
+pygetwindow>=0.0.9
+pyautogui>=0.9.54
+pycaw>=20240210
+comtypes>=1.4.4
+yt-dlp>=2024.10.0
+
+# Camera (Strictly Opt-In)
+opencv-python>=4.10.0
+
+# LAN & Device Discovery
+psutil>=6.0.0
+# Optional ONVIF discovery:
+# onvif-zeep>=0.2.12
+
+# Dev / Verification
+pytest>=8.2.0
+pytest-asyncio>=0.23.7
+ruff>=0.5.0
