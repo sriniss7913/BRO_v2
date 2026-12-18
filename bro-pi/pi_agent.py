@@ -2161,7 +2161,7 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
 
         async def _heartbeat() -> None:
             while True:
-                await asyncio.sleep(20)
+                await asyncio.sleep(120)
                 await websocket.send_text(json.dumps({"type": "ping"}))
 
         hb_task = asyncio.create_task(_heartbeat())
