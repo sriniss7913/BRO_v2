@@ -184,6 +184,9 @@ class BroPiAgent:
             on_retry_check=self._process_due_retry_jobs,
             on_watch_check=self._process_due_watch_jobs,
             on_nightly_index=self._run_nightly_file_index,
+            on_morning_briefing=self._run_morning_briefing,
+            on_whatsapp_digest=self._run_whatsapp_digest,
+            on_weekly_review=self._run_weekly_review,
         )
         self.client = genai.Client(api_key=self.config.gemini_api_key, http_options=types.HttpOptions(timeout=12000)) if self.config.gemini_api_key else None
         self._progress: dict[str, str] = {}
@@ -296,6 +299,81 @@ class BroPiAgent:
         res_pc = await self._scan_device_files("pc", scope="full")
         res_ph = await self._scan_device_files("phone", scope="full")
         self.bro_db.add_log("pi", "INFO", "file_index", f"Nightly index: pi={res_pi.get('upserted', 0)} pc={res_pc.get('upserted', 0)} phone={res_ph.get('upserted', 0)}")
+
+    async def _run_morning_briefing(self) -> None:
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+
+        script = _P(__file__).resolve().parent / "scripts" / "morning_briefing.py"
+        spec = _ilu.spec_from_file_location("morning_briefing", script)
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        res = await asyncio.to_thread(mod.build_briefing, self.bro_db.db_path)
+        text = str(res.get("text") or "").strip()
+        if not text:
+            return
+        await self.ws_hub.send_to(
+            "phone",
+            {
+                "type": "watch_job_alert",
+                "job_id": "morning_briefing",
+                "session_id": "default",
+                "title": "Morning Briefing",
+                "message": text,
+                "speak": True,
+            },
+        )
+        self.bro_db.add_log("pi", "INFO", "morning_briefing", "Morning briefing pushed to phone", session_id="default")
+
+    async def _run_whatsapp_digest(self) -> None:
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+
+        script = _P(__file__).resolve().parent / "scripts" / "whatsapp_digest.py"
+        spec = _ilu.spec_from_file_location("whatsapp_digest", script)
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        res = await asyncio.to_thread(mod.build_digest, self.bro_db.db_path)
+        text = str(res.get("text") or "").strip()
+        if not text:
+            return
+        await self.ws_hub.send_to(
+            "phone",
+            {
+                "type": "watch_job_alert",
+                "job_id": "whatsapp_digest",
+                "session_id": "default",
+                "title": "WhatsApp Digest",
+                "message": text,
+                "speak": True,
+            },
+        )
+        self.bro_db.add_log("pi", "INFO", "whatsapp_digest", "WhatsApp digest pushed to phone", session_id="default")
+
+    async def _run_weekly_review(self) -> None:
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+
+        script = _P(__file__).resolve().parent / "scripts" / "weekly_review.py"
+        spec = _ilu.spec_from_file_location("weekly_review", script)
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        res = await asyncio.to_thread(mod.build_review, self.bro_db.db_path)
+        text = str(res.get("text") or "").strip()
+        if not text:
+            return
+        await self.ws_hub.send_to(
+            "phone",
+            {
+                "type": "watch_job_alert",
+                "job_id": "weekly_review",
+                "session_id": "default",
+                "title": "Weekly Self-Review",
+                "message": text,
+                "speak": True,
+            },
+        )
+        self.bro_db.add_log("pi", "INFO", "weekly_review", "Weekly self-review pushed to phone", session_id="default")
 
     async def _broadcast_sync_bundle_updated(self) -> None:
         frame = {"type": "sync_bundle_updated", "version": self.brain.get_manifest().get("version", "")}

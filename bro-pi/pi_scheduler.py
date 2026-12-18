@@ -66,6 +66,9 @@ class PiScheduler:
         on_retry_check: Callable[[], Coroutine[Any, Any, Any]] | None = None,
         on_watch_check: Callable[[], Coroutine[Any, Any, Any]] | None = None,
         on_nightly_index: Callable[[], Coroutine[Any, Any, Any]] | None = None,
+        on_morning_briefing: Callable[[], Coroutine[Any, Any, Any]] | None = None,
+        on_whatsapp_digest: Callable[[], Coroutine[Any, Any, Any]] | None = None,
+        on_weekly_review: Callable[[], Coroutine[Any, Any, Any]] | None = None,
     ) -> None:
         self.config = config
         self.state = state
@@ -74,6 +77,9 @@ class PiScheduler:
         self.on_retry_check = on_retry_check
         self.on_watch_check = on_watch_check
         self.on_nightly_index = on_nightly_index
+        self.on_morning_briefing = on_morning_briefing
+        self.on_whatsapp_digest = on_whatsapp_digest
+        self.on_weekly_review = on_weekly_review
         self.scheduler = AsyncIOScheduler()
         self._observer: Observer | None = None
         self._watches: dict[str, Any] = {}
@@ -120,6 +126,27 @@ class PiScheduler:
                 id="__bro_nightly_file_index__",
                 replace_existing=True,
             )
+        if self.on_morning_briefing is not None:
+            self.scheduler.add_job(
+                self._run_morning_briefing,
+                trigger=CronTrigger(hour=9, minute=0, timezone="Asia/Kolkata"),
+                id="__bro_morning_briefing__",
+                replace_existing=True,
+            )
+        if self.on_whatsapp_digest is not None:
+            self.scheduler.add_job(
+                self._run_whatsapp_digest,
+                trigger=CronTrigger(hour=19, minute=0, timezone="Asia/Kolkata"),
+                id="__bro_whatsapp_digest__",
+                replace_existing=True,
+            )
+        if self.on_weekly_review is not None:
+            self.scheduler.add_job(
+                self._run_weekly_review,
+                trigger=CronTrigger(day_of_week="sun", hour=19, minute=0, timezone="Asia/Kolkata"),
+                id="__bro_weekly_review__",
+                replace_existing=True,
+            )
 
     async def _run_plan_check(self) -> None:
         if self.on_plan_check is not None:
@@ -148,6 +175,27 @@ class PiScheduler:
                 await self.on_nightly_index()
             except Exception as exc:
                 logger.warning("Nightly file index failed: %s", exc)
+
+    async def _run_morning_briefing(self) -> None:
+        if self.on_morning_briefing is not None:
+            try:
+                await self.on_morning_briefing()
+            except Exception as exc:
+                logger.warning("Morning briefing failed: %s", exc)
+
+    async def _run_whatsapp_digest(self) -> None:
+        if self.on_whatsapp_digest is not None:
+            try:
+                await self.on_whatsapp_digest()
+            except Exception as exc:
+                logger.warning("WhatsApp digest failed: %s", exc)
+
+    async def _run_weekly_review(self) -> None:
+        if self.on_weekly_review is not None:
+            try:
+                await self.on_weekly_review()
+            except Exception as exc:
+                logger.warning("Weekly review failed: %s", exc)
 
     def shutdown(self) -> None:
         if self.scheduler.running:

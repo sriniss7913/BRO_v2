@@ -19,6 +19,21 @@ from deepseek_client import DeepSeekClient, DeepSeekConfigError, build_user_mult
 from document_reader import extract_file_for_llm
 from adb_ui_agent import ensure_adb_connected, run_adb_xml_loop, run_adb_vision_loop
 
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
+try:
+    from failure_to_skill import (
+        record_failure as _fts_record_failure,
+        record_fix as _fts_record_fix,
+        build_playbook_block as _fts_playbook_block,
+        render_skill_md as _fts_render_skill_md,
+    )
+except Exception:  # pragma: no cover
+    _fts_record_failure = None  # type: ignore
+    _fts_record_fix = None  # type: ignore
+    _fts_playbook_block = None  # type: ignore
+    _fts_render_skill_md = None  # type: ignore
+
 logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -924,6 +939,28 @@ Required JSON Schema:
                     ocr_parts.append(proc.stdout.strip())
             return "\n".join(ocr_parts).strip()
 
+    async def _fts_note_outcome(self, tool_name: str, args: Any, res: Any) -> None:
+        """Failure-to-skill loop: log tool failures, capture the working fix, and auto-write a skill playbook."""
+        if _fts_record_failure is None or not isinstance(res, dict):
+            return
+        try:
+            if res.get("status") == "ok":
+                fixed = _fts_record_fix(tool_name, args)
+                if fixed:
+                    slug, md = _fts_render_skill_md(fixed)
+                    w = self.agent.brain.write_file(f"skills/{slug}.md", md)
+                    await self.agent.ws_hub.broadcast_brain_updated(w["path"], w["manifest"])
+            else:
+                _fts_record_failure(
+                    tool_name,
+                    res.get("error_code") or res.get("error_type") or "error",
+                    res.get("data") if res.get("data") is not None else res.get("error"),
+                    args=args,
+                    hint=res.get("hint"),
+                )
+        except Exception:
+            logger.debug("failure_to_skill note failed", exc_info=True)
+
     async def _execute_step(self, step: dict[str, Any], session_id: str, turn_id: str, original_msg: str) -> dict[str, Any]:
         device = str(step.get("device") or "pi_bro").strip().lower()
         if device not in self._device_locks:
@@ -1079,6 +1116,11 @@ Required JSON Schema:
         recent_arts = self.agent.bro_db.get_recent_artifacts(limit=5, session_id=session_id)
         now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST (%A)")
         sys_inst = self.agent._build_system_instruction(query=message)
+        try:
+            _pb = _fts_playbook_block() if _fts_playbook_block else ""
+        except Exception:
+            _pb = ""
+        _fts_playbook_section = ("\n" + _pb + "\n") if _pb else ""
         sys_prompt = f"""{sys_inst}
 
 [UNIFIED CLOSED-LOOP HARNESS]
@@ -1087,6 +1129,7 @@ Live Device Registry & MODEL_PROFILE:
 {json.dumps(reg, ensure_ascii=False)}
 Recent Artifacts:
 {json.dumps(recent_arts, ensure_ascii=False)}
+{_fts_playbook_section}
 
 Operating Rules:
 1. You are in a closed-loop tool-calling harness (max {max_steps} steps). Observe every tool result directly before answering.
@@ -1201,6 +1244,7 @@ Operating Rules:
                     )
 
                 step_results[step_seq] = tres
+                await self._fts_note_outcome(tname, targs, tres)
                 if isinstance(tres, dict) and tres.get("status") != "ok":
                     sig = f"{tname}:{tres.get('error_code')}:{str(tres.get('data'))[:80]}"
                     err_counts[sig] = err_counts.get(sig, 0) + 1
@@ -1342,6 +1386,7 @@ Operating Rules:
                     batch_res[sid] = {"status": "error", "error_code": "dependency_failed", "data": f"Skipped because step(s) {dep_failed} failed."}
                     continue
                 batch_res[sid] = await self._execute_step(step, session_id, turn_id, message)
+                await self._fts_note_outcome(str(step.get("action") or "unknown"), step.get("params"), batch_res[sid])
             return batch_res
 
         _fast_read_actions = {
