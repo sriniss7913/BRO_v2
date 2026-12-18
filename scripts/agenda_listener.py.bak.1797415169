@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+import os, re, json, time, sqlite3, hashlib, logging
+from datetime import datetime
+
+LOG = logging.getLogger('agenda_listener')
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+
+AGENDA = '/mnt/ssd/agenda.md'
+MEMORY = '/mnt/ssd/MEMORY.md'
+DB = '/home/tony/bro-pi/bro_state.db'
+SEEN = '/home/tony/bro-pi/scripts/.agenda_seen.json'
+
+TRAVEL_KW = ['flight','train','bus','irctc','pnr','boarding','departure','arrival','ticket','booking','hotel','check-in','checkin','redbus','indigo','air india','vistara','spicejet','train no','seat','coach','platform']
+EVENT_KW = ['event','meeting','appointment','schedule','reminder','rsvp','webinar','conference','concert','wedding','function','invite','invitation']
+
+def load_seen():
+    try:
+        with open(SEEN) as f: return set(json.load(f))
+    except Exception: return set()
+
+def save_seen(s):
+    with open(SEEN,'w') as f: json.dump(sorted(s), f)
+
+def classify(text):
+    t = text.lower()
+    if any(k in t for k in TRAVEL_KW): return 'travel'
+    if any(k in t for k in EVENT_KW): return 'event'
+    return None
+
+def parse_item(text, kind):
+    dates = re.findall(r'\b\d{1,2}[-/ ](?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[-/ ]?\d{0,4}\b|\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b', text, re.I)
+    times = re.findall(r'\b\d{1,2}:\d{2}\s?(?:AM|PM|am|pm)?\b', text)
+    pnr = re.findall(r'\b[A-Z0-9]{6,10}\b', text)
+    return {'kind': kind, 'dates': dates, 'times': times, 'refs': pnr[:3], 'raw': text.strip()}
+
+def append_md(path, header, item):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    line = f"- [{datetime.now().isoformat(timespec='seconds')}] ({item['kind']}) {item['raw']}\n"
+    if not os.path.exists(path):
+        with open(path,'w') as f: f.write(header + '\n')
+    with open(path,'a') as f: f.write(line)
+
+def sync_db(item, digest):
+    try:
+        con = sqlite3.connect(DB)
+        cur = con.cursor()
+        cur.execute("CREATE TABLE IF NOT EXISTS agenda_items (id INTEGER PRIMARY KEY AUTOINCREMENT, digest TEXT UNIQUE, kind TEXT, raw TEXT, created_at TEXT)")
+        cur.execute("INSERT OR IGNORE INTO agenda_items (digest, kind, raw, created_at) VALUES (?,?,?,?)", (digest, item['kind'], item['raw'], datetime.now().isoformat()))
+        con.commit(); con.close()
+    except Exception as e:
+        LOG.warning('db sync failed: %s', e)
+
+def handle(text):
+    kind = classify(text)
+    if not kind: return
+    digest = hashlib.sha256((kind + '|' + text.strip()).encode()).hexdigest()
+    seen = load_seen()
+    if digest in seen:
+        LOG.info('duplicate skipped: %s', digest[:12]); return
+    item = parse_item(text, kind)
+    append_md(AGENDA, '# BRO Agenda (auto-parsed travel/event)', item)
+    append_md(MEMORY, '# BRO Unified Memory (auto-parsed travel/event)', item)
+    sync_db(item, digest)
+    seen.add(digest); save_seen(seen)
+    LOG.info('captured %s item: %s', kind, text[:60])
+
+def poll():
+    # Placeholder capture hook: integrate with existing passive WhatsApp journal / SMS source
+    # Reads new rows from bro_state.db chat_journal if present
+    try:
+        con = sqlite3.connect(DB); cur = con.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='chat_journal'")
+        if cur.fetchone():
+            cur.execute("SELECT message FROM chat_journal ORDER BY rowid DESC LIMIT 50")
+            for (message,) in cur.fetchall():
+                if message: handle(message)
+        con.close()
+    except Exception as e:
+        LOG.error('poll error: %s', e)
+
+if __name__ == '__main__':
+    LOG.info('agenda_listener starting')
+    while True:
+        poll()
+        time.sleep(30)

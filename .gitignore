@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.db-*
+*.db.bak*
+*.bak
+*.bak_*
+*.pre_unified_bak
+backups/
+logs/
+inbox/
+data/
+.env
+.agenda_listener_cursor
+*.corrupt*
+bro_state.db*

@@ -1,0 +1,33 @@
+{
+  "version": "1.0",
+  "timezone": "Asia/Kolkata",
+  "roles": {
+    "agenda_db": {
+      "path": "/home/tony/bro-pi/bro_state.db",
+      "tables": [
+        "plans",
+        "memories",
+        "transactions",
+        "chat_journal",
+        "file_index"
+      ],
+      "permissions": "read_write_via_tools_or_pi_shell_sqlite3"
+    },
+    "orchestrator_prompt": {
+      "path": "/home/tony/bro-pi/brain/system_orchestrator.md",
+      "permissions": "read_only_policy"
+    },
+    "pc_snapshot": {
+      "path": "F:\\BRO\\jarvis-pc\\brain\\state_snapshot.json",
+      "permissions": "replicated_mirror_via_brain_sync"
+    },
+    "phone_bridge_db": {
+      "path": "bro_bridge_turns.db",
+      "permissions": "local_turn_log_only_never_agenda_source"
+    },
+    "user_exports_inbox": {
+      "path": "/home/tony/bro-pi/data/imports/",
+      "permissions": "explicitly_imported_txt_pdf_archives"
+    }
+  }
+}

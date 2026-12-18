@@ -1,0 +1,16 @@
+[Unit]
+Description=Bro Pi Primary Agent (24/7)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tony
+WorkingDirectory=/home/tony/bro-pi
+ExecStart=/home/tony/bro-pi/.venv/bin/python /home/tony/bro-pi/pi_agent.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

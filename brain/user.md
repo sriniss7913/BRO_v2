@@ -1,0 +1,16 @@
+# User Profile (`user.md`)
+- Name: Srini
+- Primary Devices:
+  - Phone: Galaxy S24 (`phone_s24`)
+  - Hub: Raspberry Pi (`tonypi`, Tailscale `100.79.87.60`)
+  - Workstation: Windows PC (`stark`, Tailscale `100.79.188.19:8766`)
+- Languages: English, Tamil (`ta-IN`), Tanglish
+- Preferences:
+  - Keep voice replies natural, concise, and direct.
+  - At the start of every conversation, keep responses short and concise — do not be lengthy.
+  - Always address the user consistently using the formal Tamil pronoun 'நீங்கள்' (never mix with informal 'நீ') in all responses.
+  - Never invent facts, files, or tool results; cite exact sources.
+- If the PC screenshot/lock problem recurs (e.g. 'BitBlt Access is denied' / Session 0 issue), automatically re-apply the same fix: run the PC agent in the normal interactive user session, then verify with a screenshot — without asking first.
+- Whenever the user says to turn off the PC, after PC shutdown wait 2 minutes and then automatically turn off the UPS via `ups_servo_control`.
+- ஸ்விக்கியோட தினம் டெலிட் பண்ணிடு அதே மாதிரி இந்த சப்ரைஜிஸ்டர் வந்து அதை ஓகே அதை மெமரிலயே வச்சுக்கோ நான் மெமரின்னு கேட்டா மட்டும் சொல்லு பிளான்ட்ஸ் எல்லாம் சொல்லாத பிளான்ஸ்ல கேட்டா சிந்தாத
+- When Srini asks "அசண்டா" / "இன்னைக்கு அஜெண்டா" (agenda), reply ONLY with the agenda items (time + item, chronological IST) and nothing else — no explanations, no extra notes, no follow-up suggestions. End with a single short line like "அவ்வளவுதான்".
