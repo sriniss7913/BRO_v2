@@ -170,6 +170,7 @@ class PlanFirstOrchestrator:
             "pc_worker": asyncio.Lock(),
         }
         self._ups_last_run_ts: float = 0.0
+        self._device_lock_since: dict[str, float] = {}
         self._pending_phone_steps: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._active_provider: str = "gemini"
         self._turn_doc_images: dict[str, list[dict[str, str]]] = {}
@@ -650,24 +651,60 @@ Required JSON Schema:
 
             if action == "ups_servo_control":
                 now = time.time()
-                if now - self._ups_last_run_ts < 90.0:
-                    rem = int(90 - (now - self._ups_last_run_ts))
+                # Durable cooldown: persisted to disk so a service restart cannot reset it.
+                ts_file = Path("/home/tony/bro-pi/.ups_last_run_ts")
+                last_ts = self._ups_last_run_ts
+                try:
+                    if ts_file.exists():
+                        last_ts = max(last_ts, float(ts_file.read_text().strip() or 0))
+                except Exception:
+                    pass
+                if now - last_ts < 90.0:
+                    rem = int(90 - (now - last_ts))
                     return {"status": "error", "error_code": "ups_cooldown_active", "data": f"ups_on.py cooldown active ({rem}s remaining)."}
                 h = await self._pc_http("GET", "/health", timeout=3.0)
                 if h.get("status") == "ok":
                     return {"status": "ok", "data": {"already_online": True, "pc_health": h.get("data")}, "error_code": None}
                 self._ups_last_run_ts = now
+                try:
+                    ts_file.write_text(str(now))
+                except Exception:
+                    pass
                 proc = await asyncio.to_thread(
                     subprocess.run,
-                    ["python3", "/home/tony/ups_on.py"],
+                    ["sudo", "-n", "python3", "/home/tony/ups_on.py"],
                     capture_output=True,
                     text=True,
                     timeout=20,
                 )
+                if proc.returncode != 0:
+                    return {
+                        "status": "error",
+                        "data": (proc.stdout or proc.stderr).strip(),
+                        "error_code": "ups_script_failed",
+                    }
+                # After one press, wait for the PC to boot before allowing another press.
+                # Poll up to 60s (stays inside the 90s pi_bro step timeout); the 90s
+                # durable cooldown still blocks any re-press until it expires.
+                pc_online = False
+                waited = 0
+                while waited < 60:
+                    await asyncio.sleep(5)
+                    waited += 5
+                    h2 = await self._pc_http("GET", "/health", timeout=3.0)
+                    if h2.get("status") == "ok":
+                        pc_online = True
+                        break
                 return {
-                    "status": "ok" if proc.returncode == 0 else "error",
-                    "data": (proc.stdout or proc.stderr).strip(),
-                    "error_code": None if proc.returncode == 0 else "ups_script_failed",
+                    "status": "ok",
+                    "data": {
+                        "servo_pressed": True,
+                        "pc_online": pc_online,
+                        "waited_seconds": waited,
+                        "note": "PC is online." if pc_online else "PC still offline after wait; another press allowed once 90s cooldown expires.",
+                        "output": (proc.stdout or "").strip(),
+                    },
+                    "error_code": None,
                 }
 
             if action in ("get_agenda", "agenda"):
@@ -840,20 +877,41 @@ Required JSON Schema:
                 cmd = str(params.get("command") or params.get("cmd") or "").strip()
                 if not cmd:
                     return {"status": "error", "error_code": "missing_command", "data": "command is required for run_pi_command."}
-                proc = await asyncio.to_thread(
-                    subprocess.run,
-                    cmd,
-                    shell=True,
-                    cwd="/home/tony/bro-pi",
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-                out_txt = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()[:6000]
+                def _run_shell(c: str):
+                    import os as _os, signal as _sig
+                    p = subprocess.Popen(
+                        c, shell=True, cwd="/home/tony/bro-pi",
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                        start_new_session=True,
+                    )
+                    try:
+                        o, e = p.communicate(timeout=20)
+                        return p.returncode, o or "", e or "", False
+                    except subprocess.TimeoutExpired:
+                        try:
+                            _os.killpg(_os.getpgid(p.pid), _sig.SIGKILL)
+                        except Exception:
+                            try:
+                                p.kill()
+                            except Exception:
+                                pass
+                        try:
+                            o, e = p.communicate(timeout=5)
+                        except Exception:
+                            o, e = "", ""
+                        return -9, o or "", e or "", True
+                rc, so, se, timed_out = await asyncio.to_thread(_run_shell, cmd)
+                out_txt = (so + ("\n" + se if se else "")).strip()[:6000]
+                if timed_out:
+                    return {
+                        "status": "error",
+                        "error_code": "pi_command_timeout",
+                        "data": {"command": cmd, "returncode": rc, "output": out_txt, "timed_out": True},
+                    }
                 return {
-                    "status": "ok" if proc.returncode == 0 else "error",
-                    "data": {"command": cmd, "returncode": proc.returncode, "output": out_txt},
-                    "error_code": None if proc.returncode == 0 else "pi_command_failed",
+                    "status": "ok" if rc == 0 else "error",
+                    "data": {"command": cmd, "returncode": rc, "output": out_txt},
+                    "error_code": None if rc == 0 else "pi_command_failed",
                 }
 
             if action == "push_file_to_pc":
@@ -966,19 +1024,47 @@ Required JSON Schema:
         if device not in self._device_locks:
             return {"status": "error", "error_code": "unknown_device", "data": f"Unknown device '{device}'."}
         lock = self._device_locks[device]
+        step_timeout = {"phone_s24": 120.0, "pc_worker": 90.0, "pi_bro": 90.0}.get(device, 90.0)
+        stale_after = step_timeout + 15.0
         if lock.locked():
-            return {"status": "error", "error_code": "device_busy_single_flight", "data": f"{device} already has an active step in flight."}
-        async with lock:
-            await self.agent.ws_hub.emit_step("phone", session_id, turn_id, "running", f"{device}: {step.get('action', '')}", "")
-            if device == "phone_s24":
-                res = await self._dispatch_phone_step(step, session_id, original_msg)
-            elif device == "pc_worker":
-                res = await self._dispatch_pc_step(step, session_id, turn_id)
-            else:
-                res = await self._dispatch_pi_step(step, session_id, turn_id, original_msg)
-            st = "completed" if res.get("status") == "ok" else "error"
-            await self.agent.ws_hub.emit_step("phone", session_id, turn_id, st, f"{device}: {step.get('action', '')}", str(res.get("error_code") or "ok"))
-            return res
+            held = time.time() - self._device_lock_since.get(device, time.time())
+            if held > stale_after:
+                logger.warning("Stale single-flight lock on %s held %.0fs - force-releasing.", device, held)
+                lock = asyncio.Lock()
+                self._device_locks[device] = lock
+                self._device_lock_since.pop(device, None)
+        # Wait for any in-flight step to finish instead of failing immediately.
+        # Wait slightly longer than the stale threshold so a stuck lock is force-released first.
+        wait_timeout = stale_after + 10.0
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=wait_timeout)
+        except asyncio.TimeoutError:
+            return {"status": "error", "error_code": "device_busy_single_flight", "data": f"{device} still busy after {int(wait_timeout)}s wait."}
+        self._device_lock_since[device] = time.time()
+        try:
+                await self.agent.ws_hub.emit_step("phone", session_id, turn_id, "running", f"{device}: {step.get('action', '')}", "")
+                if device == "phone_s24":
+                    coro = self._dispatch_phone_step(step, session_id, original_msg)
+                elif device == "pc_worker":
+                    coro = self._dispatch_pc_step(step, session_id, turn_id)
+                else:
+                    coro = self._dispatch_pi_step(step, session_id, turn_id, original_msg)
+                try:
+                    res = await asyncio.wait_for(coro, timeout=step_timeout)
+                except asyncio.TimeoutError:
+                    res = self._err(
+                        "EXECUTION_TIMEOUT",
+                        f"{device} step '{step.get('action', '')}' exceeded {int(step_timeout)}s - lock released.",
+                        retryable=True,
+                        error_code="step_timeout",
+                    )
+                st = "completed" if res.get("status") == "ok" else "error"
+                await self.agent.ws_hub.emit_step("phone", session_id, turn_id, st, f"{device}: {step.get('action', '')}", str(res.get("error_code") or "ok"))
+                return res
+        finally:
+            if self._device_locks.get(device) is lock:
+                self._device_lock_since.pop(device, None)
+            lock.release()
 
     async def _handle_attached_turn(
         self,
