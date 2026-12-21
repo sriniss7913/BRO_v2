@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sqlite3
 import struct
@@ -215,6 +216,28 @@ class BroStateDB:
                     created_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_recent_artifacts_ts ON recent_artifacts(created_at DESC);
+                CREATE TABLE IF NOT EXISTS agy_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    project_name TEXT NOT NULL,
+                    repo_path TEXT NOT NULL,
+                    session_id TEXT NOT NULL DEFAULT 'default',
+                    prompt TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'running',
+                    summary TEXT NOT NULL DEFAULT '',
+                    diff_stat TEXT NOT NULL DEFAULT '',
+                    log_tail TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT '',
+                    started_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS agy_project_sessions (
+                    project_name TEXT PRIMARY KEY,
+                    repo_path TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             for col_sql in (
@@ -1042,7 +1065,9 @@ class BroStateDB:
 
     def set_llm_provider(self, provider: str) -> str:
         norm = (provider or "gemini").strip().lower()
-        if norm not in ("deepseek", "gemini", "on_device"):
+        if norm in ("nimotron", "nvidia_nim", "nemotron"):
+            norm = "nvidia"
+        if norm not in ("deepseek", "nvidia", "gemini", "on_device"):
             norm = "gemini"
         with self._lock:
             self._conn.execute("CREATE TABLE IF NOT EXISTS config_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
@@ -1052,6 +1077,140 @@ class BroStateDB:
             )
             self._conn.commit()
         return norm
+
+    def get_nvidia_config(self) -> tuple[str, str]:
+        with self._lock:
+            self._conn.execute("CREATE TABLE IF NOT EXISTS config_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            r_key = self._conn.execute("SELECT value FROM config_kv WHERE key = 'nvidia_api_key'").fetchone()
+            r_mod = self._conn.execute("SELECT value FROM config_kv WHERE key = 'nvidia_model'").fetchone()
+            api_key = (r_key["value"] if r_key else "").strip() or os.getenv("NVIDIA_API_KEY", "").strip()
+            model = (r_mod["value"] if r_mod else "").strip() or os.getenv("NVIDIA_MODEL", "meta/llama-3.3-70b-instruct").strip()
+            return api_key, model
+
+    def set_nvidia_config(self, api_key: str = "", model: str = "") -> None:
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute("CREATE TABLE IF NOT EXISTS config_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)")
+            if api_key.strip():
+                self._conn.execute(
+                    "INSERT INTO config_kv(key, value, updated_at) VALUES('nvidia_api_key', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (api_key.strip(), now),
+                )
+            if model.strip():
+                self._conn.execute(
+                    "INSERT INTO config_kv(key, value, updated_at) VALUES('nvidia_model', ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (model.strip(), now),
+                )
+            self._conn.commit()
+
+    def create_agy_job(
+        self,
+        job_id: str,
+        project_name: str,
+        repo_path: str,
+        prompt: str,
+        session_id: str = "default",
+        conversation_id: str = "",
+    ) -> dict:
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO agy_jobs(job_id, project_name, repo_path, session_id, prompt, conversation_id, status, started_at, updated_at)
+                VALUES(?, ?, ?, ?, ?, ?, 'running', ?, ?)
+                """,
+                (job_id, project_name, repo_path, session_id or "default", prompt, conversation_id or "", now, now),
+            )
+            self._conn.commit()
+        return self.get_agy_job(job_id) or {}
+
+    def update_agy_job(
+        self,
+        job_id: str,
+        *,
+        status: str | None = None,
+        conversation_id: str | None = None,
+        summary: str | None = None,
+        diff_stat: str | None = None,
+        log_tail: str | None = None,
+        error: str | None = None,
+        completed: bool = False,
+    ) -> dict | None:
+        now = _utc_now()
+        sets = ["updated_at = ?"]
+        vals: list[object] = [now]
+        if status is not None:
+            sets.append("status = ?")
+            vals.append(status)
+        if conversation_id is not None:
+            sets.append("conversation_id = ?")
+            vals.append(conversation_id)
+        if summary is not None:
+            sets.append("summary = ?")
+            vals.append(summary)
+        if diff_stat is not None:
+            sets.append("diff_stat = ?")
+            vals.append(diff_stat)
+        if log_tail is not None:
+            sets.append("log_tail = ?")
+            vals.append(log_tail)
+        if error is not None:
+            sets.append("error = ?")
+            vals.append(error)
+        if completed:
+            sets.append("completed_at = ?")
+            vals.append(now)
+        vals.append(job_id)
+        with self._lock:
+            self._conn.execute(f"UPDATE agy_jobs SET {', '.join(sets)} WHERE job_id = ?", tuple(vals))
+            self._conn.commit()
+        return self.get_agy_job(job_id)
+
+    def get_agy_job(self, job_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM agy_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_agy_jobs(self, limit: int = 20) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM agy_jobs ORDER BY started_at DESC LIMIT ?",
+                (max(1, min(limit, 100)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_running_agy_jobs(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM agy_jobs WHERE status = 'running' ORDER BY started_at ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_agy_project_conversation(self, project_name: str) -> str:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT conversation_id FROM agy_project_sessions WHERE project_name = ?",
+                (project_name,),
+            ).fetchone()
+            return (row["conversation_id"] if row else "").strip()
+
+    def set_agy_project_conversation(self, project_name: str, repo_path: str, conversation_id: str) -> None:
+        if not conversation_id.strip():
+            return
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO agy_project_sessions(project_name, repo_path, conversation_id, updated_at)
+                VALUES(?, ?, ?, ?)
+                ON CONFLICT(project_name) DO UPDATE SET
+                    repo_path = excluded.repo_path,
+                    conversation_id = excluded.conversation_id,
+                    updated_at = excluded.updated_at
+                """,
+                (project_name, repo_path, conversation_id.strip(), now),
+            )
+            self._conn.commit()
 
     def get_agenda(self, day: str = "today") -> dict:
         from datetime import datetime as _dt, timedelta as _td, timezone as _tz

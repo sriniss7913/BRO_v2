@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-18T03:13:12.115882+00:00",
+  "version": "2026-12-21T11:17:47.788576+00:00",
   "files": {
     "file_registry.json": {
       "sha256": "7afc84203d722c11b793f363fe1d9166902f22ea7244b8c3a21d635bf38ae8b0",
@@ -7,19 +7,39 @@
       "updated_at": "2026-12-16T10:58:52.427780+00:00"
     },
     "ideas.md": {
-      "sha256": "70737a59fd95ecd1d76f1f104c61adbc23920bec594d742004fc8018f0a5f8c2",
-      "size_bytes": 7789,
-      "updated_at": "2026-12-17T18:31:44.399712+00:00"
+      "sha256": "5ae8f9a52c0df038a1ff64467b34546e045eefac08efe579522e52f5f488f3fa",
+      "size_bytes": 9919,
+      "updated_at": "2026-12-21T11:08:35.526061+00:00"
+    },
+    "phase1_spec.md": {
+      "sha256": "b973f6d56c424c4c5d47d218697f73fcef4d405df695a2994612e56da4750d34",
+      "size_bytes": 1903,
+      "updated_at": "2026-12-21T10:27:14.419596+00:00"
+    },
+    "skills/auto_failure_pc_action.md": {
+      "sha256": "fce7e35fd6909d22aa0d591cab016e9d3acb858217480cbc66d9f0924caa5724",
+      "size_bytes": 589,
+      "updated_at": "2026-12-20T10:27:00.998196+00:00"
     },
     "skills/auto_failure_phone_action.md": {
-      "sha256": "f24622d58410857ddfbce5a8f4d4a412e69937a9eb797abbec6be13767f4451c",
-      "size_bytes": 864,
-      "updated_at": "2026-12-17T19:15:55.961341+00:00"
+      "sha256": "71024b1029f0e95dd21dba4094df90bb58c3d54fd7eee376301879eb4e747950",
+      "size_bytes": 901,
+      "updated_at": "2026-12-19T08:15:32.904191+00:00"
     },
     "skills/auto_failure_run_pi_command.md": {
-      "sha256": "d2ed02c39c6d0797181dc4e4e35b242fd5efd5772d2b5788f975c57d30945ce1",
-      "size_bytes": 907,
-      "updated_at": "2026-12-18T03:13:12.103058+00:00"
+      "sha256": "735563434f3d3b79a8d49e02068f16111077d61c1932298fa87a7b71da05b9b9",
+      "size_bytes": 953,
+      "updated_at": "2026-12-21T11:17:47.777051+00:00"
+    },
+    "skills/auto_failure_schedule_watch_job.md": {
+      "sha256": "8c789f0a8e4266e8c1466f7089f8a3d2d03cbb307bf9c20a3b2214b10ad070a2",
+      "size_bytes": 915,
+      "updated_at": "2026-12-20T17:56:10.333130+00:00"
+    },
+    "skills/auto_failure_ups_servo_control.md": {
+      "sha256": "04bbc911ec579bf92d4fc5fadba02a63250d4eb8beb1aba1ff4ae6413200ff88",
+      "size_bytes": 457,
+      "updated_at": "2026-12-18T04:28:05.597266+00:00"
     },
     "skills/image_vision_read.md": {
       "sha256": "bcf104c9773009345bd3730346efa72c787442397d6b08c57c55278ed3376431",
@@ -47,9 +67,9 @@
       "updated_at": "2026-12-16T11:44:03.570992+00:00"
     },
     "system_pc.md": {
-      "sha256": "092b206661b5a5368791423e63c54b87136cb1ce33559c0523de117ea1eb278f",
-      "size_bytes": 590,
-      "updated_at": "2026-12-16T10:42:11.664423+00:00"
+      "sha256": "1e54b9fa0ddcf2ae498b4cf1b6e8be296f7d09b259078ac816b96807a66df3a6",
+      "size_bytes": 958,
+      "updated_at": "2026-12-21T11:09:54.972123+00:00"
     },
     "system_phone.md": {
       "sha256": "4a4ae04598a1ad4b00afc609ae6b832dc6ea356ecea07a1fad679c57d25e184c",
@@ -57,9 +77,9 @@
       "updated_at": "2026-12-16T10:42:11.500426+00:00"
     },
     "user.md": {
-      "sha256": "af60deb12580ffaeb9a6ca8e6d4add034e94e921de9d5798b9ccfcd5e21214cf",
-      "size_bytes": 1878,
-      "updated_at": "2026-12-16T11:47:28.246766+00:00"
+      "sha256": "e53db03164a19096236b8b1a32e87a27abc1a1c84545a4ac420de29ec3c78b95",
+      "size_bytes": 2200,
+      "updated_at": "2026-12-21T05:15:03.456913+00:00"
     }
   }
 }

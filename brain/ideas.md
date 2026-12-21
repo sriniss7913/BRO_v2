@@ -96,3 +96,21 @@
 - Problem: if `bro-pi.service` crash-loops or a backup is corrupt, nobody knows until Srini notices.
 - Plan: weekly -> check NRestarts in last 24h (alert phone if > 3 with last journal error); monthly -> restore latest `.bak` into a temp DB and run `integrity_check` + row counts.
 - Files: `scripts/nightly_health.sh`, `scripts/weekly_review.py`.
+
+## 19. AEC mode app-level wake-lock (BRO live)  [status: idea]
+- Problem (real, 2026-12-21): during BRO live / AEC mode the phone must not sleep. Current workaround is Pi ADB (`scripts/aec_keepawake.sh on|on_batt|off`) — `on` needs charger, `on_batt` keeps screen ON (~10-15%/hr drain) and has ~5s wake delay that can pause mic.
+- Plan: app-level fix in BRO Android app -> Foreground Service (`foregroundServiceType="microphone"`) + `PARTIAL_WAKE_LOCK` (with timeout) + `FLAG_KEEP_SCREEN_ON` only while AEC active. Works with screen OFF, no charger, no ADB, no watcher delay.
+- Files: `bro-android-repo` (BroAccessibilityService / AEC foreground service), needs PC online to rebuild + install APK.
+- Note: Srini decided (2026-12-21) to do this later; until then use `aec_keepawake.sh`.
+
+## 20. Unified entity graph + location-time linking (Layer 1+2)  [status: implemented 2026-12-21]
+- Problem: agenda, travel plans, memories, expenses, WhatsApp/SMS messages are stored in separate tables with no cross-links; location history (hourly) was not related to anything.
+- Implemented (2026-12-21):
+  - New tables: `entities` (134), `entity_mentions` (307), `links` (220) with indexes.
+  - `scripts/entity_linker.py` — regex extractor (amount/date/time/phone/email/PNR/known names) + nearest-time location join (±60 min window, `link_type='location_time'`).
+  - `scripts/agenda_listener.py` — `entity_linker.link_new_rows(conn, cursor)` hook in the 15s poll loop (live, incremental, idempotent).
+  - Backfill done: 126 chat_journal + 35 plans + 33 transactions; Karishya entity 25 mentions linked to plans.
+- Remaining / next:
+  - SMS ingest (notification listener package filter + ADB `content://sms/inbox` backfill) — needs PC online for APK rebuild / ADB wireless.
+  - Gmail ingest (OAuth) — later.
+  - Place entities (locality names from addresses) as first-class entities — DONE 2026-12-21: 11 place entities (West Saidapet, Mambalam, Kodambakkam, Vadapalani, Porur, Poonamallee, Ashok Nagar, Chennai, Bengaluru, Bangalore, Electronic City), 145 `place_visit` links, 154 place mentions via `link_location_places()`.

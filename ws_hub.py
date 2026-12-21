@@ -117,3 +117,18 @@ class ConnectionManager:
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
         )
+
+    async def broadcast_agy_job_update(self, job: dict[str, Any]) -> int:
+        return await self.broadcast(
+            {
+                "type": "agy_job_update",
+                "job_id": job.get("job_id", ""),
+                "project_name": job.get("project_name", ""),
+                "status": job.get("status", ""),
+                "summary": job.get("summary", ""),
+                "diff_stat": job.get("diff_stat", ""),
+                "log_tail": job.get("log_tail", "")[-600:],
+                "error": job.get("error", ""),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        )

@@ -14,3 +14,4 @@
 - Whenever the user says to turn off the PC, after PC shutdown wait 2 minutes and then automatically turn off the UPS via `ups_servo_control`.
 - ஸ்விக்கியோட தினம் டெலிட் பண்ணிடு அதே மாதிரி இந்த சப்ரைஜிஸ்டர் வந்து அதை ஓகே அதை மெமரிலயே வச்சுக்கோ நான் மெமரின்னு கேட்டா மட்டும் சொல்லு பிளான்ட்ஸ் எல்லாம் சொல்லாத பிளான்ஸ்ல கேட்டா சிந்தாத
 - When Srini asks "அசண்டா" / "இன்னைக்கு அஜெண்டா" (agenda), reply ONLY with the agenda items (time + item, chronological IST) and nothing else — no explanations, no extra notes, no follow-up suggestions. End with a single short line like "அவ்வளவுதான்".
+- Bro's GitHub repo is `https://github.com/sriniss7913/BRO_v2` (default branch `origin/main`, local Pi clone `/home/tony/bro-pi`, deploy key `~/.ssh/bro_v2_deploy`, contains `bro-pi/`, `jarvis-pc/`, `bro-android/`). Whenever the user mentions GitHub or BRO repo, treat this repo as the known default without asking again.
