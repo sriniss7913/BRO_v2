@@ -362,7 +362,7 @@ fun ChatScreen(
                             fontSize = 11.sp,
                             modifier = Modifier.weight(1f)
                         )
-                        TextButton(onClick = { wsClient.clearSteps() }) {
+                        TextButton(onClick = { wsClient.clearPlanEvent() }) {
                             Text("OK", color = JarvisCyan, fontSize = 11.sp)
                         }
                     }

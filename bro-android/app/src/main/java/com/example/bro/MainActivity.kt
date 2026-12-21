@@ -194,6 +194,8 @@ fun BroApp() {
     var activeLlmProvider by remember { mutableStateOf(bridgeConfig.llmProvider) }
     var showModelPickerDialog by remember { mutableStateOf(false) }
     var deepSeekApiKeyInput by remember { mutableStateOf(bridgeConfig.deepSeekApiKey) }
+    var nvidiaApiKeyInput by remember { mutableStateOf(bridgeConfig.nvidiaApiKey) }
+    var nvidiaModelInput by remember { mutableStateOf(bridgeConfig.nvidiaModel) }
     fun selectLlmProvider(prov: String) {
         val norm = prov.trim().lowercase().ifBlank { "gemini" }
         activeLlmProvider = norm
@@ -201,6 +203,20 @@ fun BroApp() {
         com.example.bro.bridge.PiHubWsClientHolder.get(context).sendSetModel(norm)
     }
     var activeMainTab by remember { mutableStateOf(1) }
+    var activeAgyProject by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var agyProjects by remember {
+        mutableStateOf(
+            listOf(
+                "KarishyaHR" to "G:\\KarishyaHR",
+                "Karishya_leads" to "G:\\Karishya_leads",
+                "BRO-V2" to "G:\\BRO-V2"
+            )
+        )
+    }
+    var activeAgyJob by remember { mutableStateOf<org.json.JSONObject?>(null) }
+    var agyDropdownExpanded by remember { mutableStateOf(false) }
+    val seenAgyCompletedJobs = remember { mutableSetOf<String>() }
+    val agyWsEvent by com.example.bro.bridge.PiHubWsClientHolder.get(context).agyJobEvent.collectAsState()
     var unifiedPhoneTaskBaseline by remember { mutableStateOf<Int?>(null) }
     var unifiedPhoneReply by remember { mutableStateOf<Pair<Long, String>?>(null) }
     var bridgePiUrlInput by remember { mutableStateOf(bridgeConfig.piUrl) }
@@ -253,6 +269,18 @@ fun BroApp() {
         mutableStateListOf(
             Message("⚡ B.R.O. Personal AI Assistant Online. Autonomous phone control ready.", false)
         )
+    }
+
+    LaunchedEffect(agyWsEvent) {
+        val ev = agyWsEvent ?: return@LaunchedEffect
+        activeAgyJob = ev
+        val jid = ev.optString("job_id", "")
+        val st = ev.optString("status", "")
+        if (jid.isNotBlank() && st in setOf("completed", "failed", "stopped") && seenAgyCompletedJobs.add(jid)) {
+            val summary = ev.optString("summary", "").trim()
+                .ifBlank { "AGY (${ev.optString("project_name")}) finished with status: $st" }
+            messages.add(Message(summary, false))
+        }
     }
 
     LaunchedEffect(isRunningTask) {
@@ -447,6 +475,38 @@ fun BroApp() {
             messages.add(Message(commandText, true))
             messages.add(Message(factReply, false))
             com.example.bro.agent.UserConversationMemory.addTurn(context, commandText, commandText, factReply)
+            return
+        }
+
+        // AGY Project Workspace Routing (runs detached on jarvis-pc so B.R.O. stays free)
+        val cmdLower = commandText.trim().lowercase()
+        if (cmdLower == "stop agy" || cmdLower == "agy stop") {
+            val runningId = activeAgyJob?.optString("job_id", "")?.takeIf { it.isNotBlank() }
+            messages.add(Message(commandText, true))
+            if (runningId == null) {
+                messages.add(Message("No active AGY job is currently running.", false))
+            } else {
+                scope.launch {
+                    val res = com.example.bro.bridge.PiHubWsClientHolder.get(context).stopAgyJob(runningId)
+                    messages.add(Message(if (res.optBoolean("ok")) "⏹️ Stopped AGY job $runningId." else "Stop failed: ${res.optString("error")}", false))
+                }
+            }
+            return
+        }
+        val selectedAgy = activeAgyProject
+        if (selectedAgy != null && resumedGoal == null) {
+            messages.add(Message("[AGY:${selectedAgy.first}] $commandText", true))
+            scope.launch {
+                val res = com.example.bro.bridge.PiHubWsClientHolder.get(context)
+                    .startAgyJob(selectedAgy.first, selectedAgy.second, commandText, "default")
+                if (res.optBoolean("ok")) {
+                    val jobObj = res.optJSONObject("job")
+                    if (jobObj != null) activeAgyJob = jobObj
+                    messages.add(Message("🚀 Started AGY on **${selectedAgy.first}** (`${jobObj?.optString("job_id", "")}`). B.R.O. stays free — I'll notify you when it finishes.", false))
+                } else {
+                    messages.add(Message("⚠️ Could not start AGY on ${selectedAgy.first}: ${res.optString("error", "PC offline or agy not ready")}", false))
+                }
+            }
             return
         }
 
@@ -1131,6 +1191,7 @@ fun BroApp() {
             if (showModelPickerDialog) {
             val options = listOf(
                 Triple("deepseek", "DeepSeek V4.1 Flash", "deepseek-flash · Fast + thinking for PC"),
+                Triple("nvidia", "NVIDIA NIM (Free)", "${bridgeConfig.nvidiaModel} · Free NIM API"),
                 Triple("gemini", "Gemini 3.5 Flash-Lite", "gemini-3.5-flash-lite · Default Hub"),
                 Triple("on_device", "On-Device", "Local phone execution & fallback")
             )
@@ -1316,7 +1377,10 @@ fun BroApp() {
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
                         Text("Mode", color = JarvisTextSecondary, fontSize = 11.sp)
                         Spacer(modifier = Modifier.width(8.dp))
                         FilterChip(
@@ -1336,6 +1400,85 @@ fun BroApp() {
                             },
                             label = { Text("Vision", fontSize = 11.sp) }
                         )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Box {
+                            FilterChip(
+                                selected = activeAgyProject != null,
+                                onClick = {
+                                    agyDropdownExpanded = true
+                                    scope.launch {
+                                        val live = com.example.bro.bridge.PiHubWsClientHolder.get(context).fetchAgyProjects()
+                                        if (live.isNotEmpty()) agyProjects = live
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        if (activeAgyProject != null) "AGY: ${activeAgyProject!!.first} ▼" else "AGY: Off ▼",
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            )
+                            DropdownMenu(
+                                expanded = agyDropdownExpanded,
+                                onDismissRequest = { agyDropdownExpanded = false },
+                                containerColor = Color(0xFF0D182E)
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Off (Normal B.R.O. Chat)", fontSize = 12.sp, color = JarvisTextPrimary) },
+                                    onClick = {
+                                        activeAgyProject = null
+                                        agyDropdownExpanded = false
+                                    }
+                                )
+                                agyProjects.forEach { proj ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(proj.first, fontSize = 12.sp, color = JarvisCyan, fontWeight = FontWeight.Medium)
+                                                Text(proj.second, fontSize = 10.sp, color = JarvisTextSecondary)
+                                            }
+                                        },
+                                        onClick = {
+                                            activeAgyProject = proj
+                                            agyDropdownExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    val curAgy = activeAgyJob
+                    if (curAgy != null && curAgy.optString("status") == "running") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .background(Color(0x2200E5FF), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "⚙️ AGY running on ${curAgy.optString("project_name")}...",
+                                fontSize = 11.sp,
+                                color = JarvisCyan,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "Stop",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = JarvisRed,
+                                modifier = Modifier.clickable {
+                                    val jid = curAgy.optString("job_id")
+                                    if (jid.isNotBlank()) {
+                                        scope.launch {
+                                            com.example.bro.bridge.PiHubWsClientHolder.get(context).stopAgyJob(jid)
+                                        }
+                                    }
+                                }
+                            )
+                        }
                     }
                     if (executionMode == "VISION") {
                         Text(
@@ -1616,8 +1759,9 @@ fun BroApp() {
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     listOf(
-                                        "deepseek" to "DeepSeek V4.1",
-                                        "gemini" to "Gemini 3.5",
+                                        "deepseek" to "DeepSeek",
+                                        "nvidia" to "NVIDIA NIM",
+                                        "gemini" to "Gemini",
                                         "on_device" to "On-Device"
                                     ).forEach { (id, label) ->
                                         FilterChip(
@@ -1634,6 +1778,179 @@ fun BroApp() {
                                     value = deepSeekApiKeyInput,
                                     onValueChange = { deepSeekApiKeyInput = it },
                                     placeholder = { Text("sk-...", color = JarvisTextSecondary) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = JarvisCyan,
+                                        unfocusedBorderColor = Color(0x4400E5FF),
+                                        focusedTextColor = JarvisTextPrimary,
+                                        unfocusedTextColor = JarvisTextPrimary
+                                    )
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text("NVIDIA NIM API Key (Free at build.nvidia.com):", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = JarvisTextPrimary)
+                                Spacer(modifier = Modifier.height(4.dp))
+                                OutlinedTextField(
+                                    value = nvidiaApiKeyInput,
+                                    onValueChange = { nvidiaApiKeyInput = it },
+                                    placeholder = { Text("nvapi-...", color = JarvisTextSecondary) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = JarvisCyan,
+                                        unfocusedBorderColor = Color(0x4400E5FF),
+                                        focusedTextColor = JarvisTextPrimary,
+                                        unfocusedTextColor = JarvisTextPrimary
+                                    )
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                var nvidiaDropdownExpanded by remember { mutableStateOf(false) }
+                                var fetchedNvidiaModels by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+                                var fetchingNvidiaModels by remember { mutableStateOf(false) }
+                                var nvidiaFetchStatus by remember { mutableStateOf<String?>(null) }
+                                val defaultNvidiaPresets = listOf(
+                                    "moonshotai/kimi-k3.1-pro" to "Kimi K3.1 Pro (Best Reasoning · Free)",
+                                    "nvidia/nemotron-3-ultra-550b-a55b" to "Nemotron 3 Ultra 550B (1M Ctx · Free)",
+                                    "minimaxai/minimax-m3.1-flash" to "MiniMax M3.1 Flash (Tool Use · Free)",
+                                    "z-ai/glm-5.3-flash" to "GLM 5.3 Flash (Fast · Free)",
+                                    "qwen/qwen4-35b-a3b" to "Qwen4 35B-A3B (Lightweight · Free)",
+                                    "google/gemma-3-12b-it" to "Gemma 3 12B IT (Multimodal · Free)"
+                                )
+                                val nvidiaPresets = fetchedNvidiaModels.ifEmpty { defaultNvidiaPresets }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("NVIDIA NIM Model:", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = JarvisCyan)
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (fetchingNvidiaModels) return@OutlinedButton
+                                            fetchingNvidiaModels = true
+                                            nvidiaFetchStatus = "Fetching..."
+                                            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                                try {
+                                                    val reqBuilder = okhttp3.Request.Builder()
+                                                        .url("https://integrate.api.nvidia.com/v1/models")
+                                                        .get()
+                                                    val key = nvidiaApiKeyInput.trim()
+                                                    if (key.isNotEmpty()) {
+                                                        reqBuilder.header("Authorization", "Bearer $key")
+                                                    }
+                                                    val client = okhttp3.OkHttpClient.Builder()
+                                                        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                                                        .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                                                        .build()
+                                                    val bodyStr = client.newCall(reqBuilder.build()).execute().use { resp ->
+                                                        if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
+                                                        resp.body?.string() ?: throw RuntimeException("Empty response")
+                                                    }
+                                                    val arr = org.json.JSONObject(bodyStr).optJSONArray("data")
+                                                        ?: throw RuntimeException("No data array")
+                                                    val ids = mutableListOf<String>()
+                                                    for (i in 0 until arr.length()) {
+                                                        val id = arr.optJSONObject(i)?.optString("id")?.trim().orEmpty()
+                                                        if (id.isNotEmpty()) ids.add(id)
+                                                    }
+                                                    val sorted = ids.distinct().sortedWith(
+                                                        compareBy<String> {
+                                                            val low = it.lowercase()
+                                                            when {
+                                                                low.contains("embed") || low.contains("clip") || low.contains("pii") || low.contains("guard") || low.contains("detector") -> 1
+                                                                else -> 0
+                                                            }
+                                                        }.thenBy { it }
+                                                    ).map { id ->
+                                                        val presetLabel = defaultNvidiaPresets.firstOrNull { it.first == id }?.second
+                                                        id to (presetLabel ?: "$id (Live)")
+                                                    }
+                                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                                        fetchingNvidiaModels = false
+                                                        if (sorted.isNotEmpty()) {
+                                                            fetchedNvidiaModels = sorted
+                                                            nvidiaFetchStatus = "Loaded ${sorted.size} live models"
+                                                            nvidiaDropdownExpanded = true
+                                                        } else {
+                                                            nvidiaFetchStatus = "No models returned"
+                                                        }
+                                                    }
+                                                } catch (e: Exception) {
+                                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                                        fetchingNvidiaModels = false
+                                                        nvidiaFetchStatus = "Fetch failed: ${e.message}"
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        enabled = !fetchingNvidiaModels,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                        border = BorderStroke(1.dp, JarvisCyan),
+                                        modifier = Modifier.height(28.dp)
+                                    ) {
+                                        Text(
+                                            if (fetchingNvidiaModels) "Fetching..." else "Fetch Free Models",
+                                            fontSize = 11.sp,
+                                            color = JarvisCyan
+                                        )
+                                    }
+                                }
+                                if (nvidiaFetchStatus != null) {
+                                    Text(
+                                        nvidiaFetchStatus!!,
+                                        fontSize = 10.sp,
+                                        color = if (nvidiaFetchStatus!!.startsWith("Fetch failed")) Color(0xFFFF6B6B) else JarvisTextSecondary
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Box(modifier = Modifier.fillMaxWidth()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = Color(0xFF0D182E),
+                                        border = BorderStroke(1.dp, JarvisCyan),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { nvidiaDropdownExpanded = true }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                nvidiaPresets.firstOrNull { it.first == nvidiaModelInput }?.second ?: nvidiaModelInput,
+                                                fontSize = 12.sp,
+                                                color = JarvisTextPrimary,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Text("▼", fontSize = 10.sp, color = JarvisCyan)
+                                        }
+                                    }
+                                    DropdownMenu(
+                                        expanded = nvidiaDropdownExpanded,
+                                        onDismissRequest = { nvidiaDropdownExpanded = false },
+                                        containerColor = Color(0xFF0D182E)
+                                    ) {
+                                        nvidiaPresets.forEach { (modelId, modelLabel) ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Column {
+                                                        Text(modelLabel, fontSize = 12.sp, color = JarvisTextPrimary, fontWeight = FontWeight.Medium)
+                                                        Text(modelId, fontSize = 10.sp, color = JarvisTextSecondary)
+                                                    }
+                                                },
+                                                onClick = {
+                                                    nvidiaModelInput = modelId
+                                                    nvidiaDropdownExpanded = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                OutlinedTextField(
+                                    value = nvidiaModelInput,
+                                    onValueChange = { nvidiaModelInput = it },
+                                    label = { Text("Or custom NVIDIA model ID", fontSize = 11.sp) },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                     colors = OutlinedTextFieldDefaults.colors(
@@ -2171,6 +2488,8 @@ fun BroApp() {
                                         GroqRepository.selectedOpenRouterModel = selectedOpenRouterModel.trim()
 
                                         bridgeConfig.deepSeekApiKey = deepSeekApiKeyInput.trim()
+                                        bridgeConfig.nvidiaApiKey = nvidiaApiKeyInput.trim()
+                                        bridgeConfig.nvidiaModel = nvidiaModelInput.trim()
                                         selectLlmProvider(activeLlmProvider)
                                         prefs.edit()
                                             .putString("gemini_api_key", geminiApiKey.trim())

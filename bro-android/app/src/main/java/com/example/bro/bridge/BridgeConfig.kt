@@ -59,6 +59,14 @@ class BridgeConfig(context: Context) {
         get() = (prefs.getString(KEY_DEEPSEEK_API_KEY, "") ?: "").ifBlank { com.example.bro.BuildConfig.DEEPSEEK_API_KEY }
         set(value) = prefs.edit().putString(KEY_DEEPSEEK_API_KEY, value.trim()).apply()
 
+    var nvidiaApiKey: String
+        get() = (prefs.getString(KEY_NVIDIA_API_KEY, "") ?: "").trim()
+        set(value) = prefs.edit().putString(KEY_NVIDIA_API_KEY, value.trim()).apply()
+
+    var nvidiaModel: String
+        get() = (prefs.getString(KEY_NVIDIA_MODEL, DEFAULT_NVIDIA_MODEL) ?: DEFAULT_NVIDIA_MODEL).trim().ifBlank { DEFAULT_NVIDIA_MODEL }
+        set(value) = prefs.edit().putString(KEY_NVIDIA_MODEL, value.trim().ifBlank { DEFAULT_NVIDIA_MODEL }).apply()
+
     var routeMode: BridgeRouteMode
         get() = when (prefs.getString(KEY_ROUTE_MODE, "ROUTE_PI")) {
             "ROUTE_PC" -> BridgeRouteMode.ROUTE_PC
@@ -99,11 +107,28 @@ class BridgeConfig(context: Context) {
         get() = prefs.getFloat(KEY_BARGE_IN_FACTOR, 2.4f).coerceIn(1.5f, 4.0f)
         set(value) = prefs.edit().putFloat(KEY_BARGE_IN_FACTOR, value.coerceIn(1.5f, 4.0f)).apply()
 
+    var wakeWordEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAKE_WORD_ENABLED, false)
+        set(value) = prefs.edit().putBoolean(KEY_WAKE_WORD_ENABLED, value).apply()
+
+    var wakeWordPhrase: String
+        get() = (prefs.getString(KEY_WAKE_WORD_PHRASE, "HEY BRO") ?: "HEY BRO").trim().ifBlank { "HEY BRO" }
+        set(value) = prefs.edit().putString(KEY_WAKE_WORD_PHRASE, value.trim().ifBlank { "HEY BRO" }).apply()
+
+    var wakeWordVoiceMatchEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAKE_WORD_VOICE_MATCH, false)
+        set(value) = prefs.edit().putBoolean(KEY_WAKE_WORD_VOICE_MATCH, value).apply()
+
+    var wakeWordVoiceprint: String
+        get() = prefs.getString(KEY_WAKE_WORD_VOICEPRINT, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_WAKE_WORD_VOICEPRINT, value).apply()
+
     companion object {
         const val PREFS_NAME = "bro_prefs"
         const val DEFAULT_PI_URL = "http://100.79.87.60:8768"
         const val DEFAULT_PC_URL = "http://100.79.188.19:8766"
         const val DEFAULT_LOCALE = "ta-IN"
+        const val DEFAULT_NVIDIA_MODEL = "moonshotai/kimi-k3.1-pro"
         const val DEFAULT_PI_SSH_HOST = "100.79.87.60"
         const val DEFAULT_PI_SSH_USER = "tony"
         const val DEFAULT_PI_SSH_PASSWORD = "tony"
@@ -119,6 +144,8 @@ class BridgeConfig(context: Context) {
         private const val KEY_WHISPER_MODE = "bridge_whisper_mode"
         private const val KEY_LLM_PROVIDER = "bridge_llm_provider"
         private const val KEY_DEEPSEEK_API_KEY = "bridge_deepseek_api_key"
+        private const val KEY_NVIDIA_API_KEY = "bridge_nvidia_api_key"
+        private const val KEY_NVIDIA_MODEL = "bridge_nvidia_model"
         private const val KEY_ROUTE_MODE = "bridge_route_mode"
         private const val KEY_PI_SSH_HOST = "bridge_pi_ssh_host"
         private const val KEY_PI_SSH_USER = "bridge_pi_ssh_user"
@@ -128,5 +155,9 @@ class BridgeConfig(context: Context) {
         private const val KEY_VAD_MANUAL_FLOOR_RMS = "bridge_vad_manual_floor_rms"
         private const val KEY_SPEECH_SILENCE_MS = "bridge_speech_silence_ms"
         private const val KEY_BARGE_IN_FACTOR = "bridge_barge_in_factor"
+        private const val KEY_WAKE_WORD_ENABLED = "bridge_wake_word_enabled"
+        private const val KEY_WAKE_WORD_PHRASE = "bridge_wake_word_phrase"
+        private const val KEY_WAKE_WORD_VOICE_MATCH = "bridge_wake_word_voice_match"
+        private const val KEY_WAKE_WORD_VOICEPRINT = "bridge_wake_word_voiceprint"
     }
 }

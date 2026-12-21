@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "F:\BRO\jarvis-pc"
+cd /d "G:\BRO-V2\jarvis-pc"
 
 if not exist "data\logs" mkdir "data\logs"
 if not exist "data\logs\jarvis.log" type nul > "data\logs\jarvis.log"
@@ -11,7 +11,7 @@ for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":8766 " ^| findstr "LISTENIN
 )
 
 :loop
-"F:\BRO\jarvis-pc\.venv\Scripts\python.exe" local_pc_agent.py --daemon >> "data\logs\jarvis_stdout.log" 2>&1
+"G:\BRO-V2\jarvis-pc\.venv\Scripts\python.exe" local_pc_agent.py --daemon >> "data\logs\jarvis_stdout.log" 2>&1
 if %ERRORLEVEL% EQU 42 (
     timeout /t 2 /nobreak >nul
     goto loop

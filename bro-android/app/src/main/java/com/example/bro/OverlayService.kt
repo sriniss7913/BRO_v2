@@ -108,9 +108,33 @@ class OverlayService : Service() {
             setupStatusBadge(overlayType)
             setupCloseTarget(overlayType)
             setupBubble()
+            observeBroLiveOverlayState()
         } catch (e: Exception) {
             e.printStackTrace()
             stopSelf()
+        }
+    }
+
+    private fun observeBroLiveOverlayState() {
+        scope.launch {
+            com.example.bro.bridge.BroLiveService.isRunning.collect { running ->
+                if (running) {
+                    setBubbleActiveVisual(true)
+                    setStatusPill("B.R.O. Live · AEC")
+                } else {
+                    setBubbleActiveVisual(false)
+                    if (!isListening && !isProcessing) {
+                        setStatusPill(null)
+                    }
+                }
+            }
+        }
+        scope.launch {
+            com.example.bro.bridge.BroLiveService.isModelSpeaking.collect { speaking ->
+                if (com.example.bro.bridge.BroLiveService.isRunning.value) {
+                    setStatusPill(if (speaking) "Speaking..." else "Listening (AEC)...")
+                }
+            }
         }
     }
 
@@ -232,30 +256,35 @@ class OverlayService : Service() {
     }
 
     private fun onSingleTapBubble() {
-        if (isListening) {
-            isListening = false
-            speech.cancelListening()
+        if (com.example.bro.bridge.BroLiveService.isRunning.value) {
+            com.example.bro.bridge.BroLiveService.stop(this)
             setBubbleActiveVisual(false)
             setStatusPill(null)
             return
         }
-        if (isProcessing) return
-        speech.stopSpeaking()
-        isListening = true
-        setBubbleActiveVisual(true)
-        setStatusPill("Listening...")
-        speech.startListening(
-            localeTag = config.ttsLocale
-        ) { finalText ->
-            isListening = false
-            setBubbleActiveVisual(false)
-            val clean = finalText.trim()
-            if (clean.isBlank()) {
-                setStatusPill(null)
-                return@startListening
-            }
-            dispatchVoiceQuery(clean)
+        val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+            this,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            setStatusPill("Mic permission required")
+            return
         }
+        isListening = false
+        speech.stopVadLoop()
+        speech.cancelListening()
+        speech.stopSpeaking()
+        val targetBase = if (config.routeMode == com.example.bro.bridge.BridgeRouteMode.ROUTE_PC) config.pcUrl else config.piUrl
+        val targetAgent = if (config.routeMode == com.example.bro.bridge.BridgeRouteMode.ROUTE_PC) "pc_worker" else "pi_bro"
+        setBubbleActiveVisual(true)
+        setStatusPill("Connecting B.R.O. Live...")
+        com.example.bro.bridge.BroLiveService.start(
+            context = this,
+            baseHttpUrl = targetBase,
+            token = config.pcAgentToken,
+            sessionId = config.sessionId,
+            targetAgent = targetAgent
+        )
     }
 
     private fun dispatchVoiceQuery(text: String) {

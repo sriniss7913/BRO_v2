@@ -870,6 +870,36 @@ def build_mcp_server(
             return JSONResponse({"ok": True, "closed": True})
         return JSONResponse({"ok": True, "closed": False})
 
+    async def agy_projects_route(request: Request) -> JSONResponse:
+        return JSONResponse({"ok": True, "projects": agy_sup.list_projects()})
+
+    async def agy_start_route(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body."}, status_code=400)
+        repo_path = str(body.get("repo_path") or "").strip()
+        prompt = str(body.get("prompt") or "").strip()
+        conversation_id = str(body.get("conversation_id") or "").strip() or None
+        mode = str(body.get("mode") or "accept-edits").strip()
+        if not repo_path or not prompt:
+            return JSONResponse({"ok": False, "error": "'repo_path' and 'prompt' are required."}, status_code=400)
+        try:
+            res = agy_sup.start_async_job(repo_path, prompt, conversation_id=conversation_id, mode=mode)
+            return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=403)
+
+    async def agy_status_route(request: Request) -> JSONResponse:
+        job_id = str(request.path_params.get("job_id") or "").strip()
+        res = agy_sup.get_job_status(job_id)
+        return JSONResponse(res, status_code=200 if res.get("ok") else 404)
+
+    async def agy_stop_route(request: Request) -> JSONResponse:
+        job_id = str(request.path_params.get("job_id") or "").strip()
+        res = agy_sup.stop_job(job_id)
+        return JSONResponse(res, status_code=200 if res.get("ok") else 404)
+
     mcp_http_app = mcp.streamable_http_app()
     app = Starlette(
         routes=[
@@ -882,6 +912,10 @@ def build_mcp_server(
             Route("/chat/audio", chat_audio_route, methods=["POST"]),
             Route("/chat/cancel", chat_cancel_route, methods=["POST"]),
             Route("/chat/progress", chat_progress_route, methods=["GET"]),
+            Route("/agy/projects", agy_projects_route, methods=["GET"]),
+            Route("/agy/start", agy_start_route, methods=["POST"]),
+            Route("/agy/status/{job_id}", agy_status_route, methods=["GET"]),
+            Route("/agy/stop/{job_id}", agy_stop_route, methods=["POST"]),
             Route("/files/upload", file_upload_route, methods=["POST"]),
             Route("/files/download/{file_id}", file_download_route, methods=["GET"]),
             Route("/files/scan", files_scan_route, methods=["POST"]),

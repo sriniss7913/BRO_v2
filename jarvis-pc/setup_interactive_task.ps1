@@ -12,12 +12,13 @@ foreach ($svcName in @("JarvisPCAgent", "bro-pc", "JarvisPCWorker")) {
 }
 
 $ErrorActionPreference = "Stop"
-$pythonExe = "F:\BRO\jarvis-pc\.venv\Scripts\python.exe"
-$scriptPath = "F:\BRO\jarvis-pc\local_pc_agent.py"
-$action = New-ScheduledTaskAction -Execute $pythonExe -Argument "`"$scriptPath`" --daemon" -WorkingDirectory "F:\BRO\jarvis-pc"
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+$userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$pythonExe = "G:\BRO-V2\jarvis-pc\.venv\Scripts\pythonw.exe"
+$scriptPath = "G:\BRO-V2\jarvis-pc\local_pc_agent.py"
+$action = New-ScheduledTaskAction -Execute $pythonExe -Argument "`"$scriptPath`" --daemon" -WorkingDirectory "G:\BRO-V2\jarvis-pc"
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $userId
+$principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
 
 Register-ScheduledTask -TaskName "JarvisPCAgent" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-Write-Output "Registered JarvisPCAgent Task Scheduler job (AtLogOn + InteractiveToken Session 1)."
+Write-Output "Registered JarvisPCAgent Task Scheduler job (AtLogOn + InteractiveToken Session 1 + AutoRestart)."

@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from google.genai import types
-from deepseek_client import DeepSeekClient, DeepSeekConfigError, build_user_multimodal_content
+from deepseek_client import DeepSeekClient, DeepSeekConfigError, NvidiaNimClient, build_user_multimodal_content
 from document_reader import extract_file_for_llm
 from adb_ui_agent import ensure_adb_connected, run_adb_xml_loop, run_adb_vision_loop
 
@@ -255,12 +255,26 @@ class PlanFirstOrchestrator:
 
         reg = self.registry.snapshot(active_provider=self._active_provider)
         recent_arts = self.agent.bro_db.get_recent_artifacts(limit=5, session_id=session_id)
+        ctx_3tier = self.agent.memory_manager.build_context(session_id or "default", message)
+        user_md = str(ctx_3tier.get("user_md") or "").strip()
+        rolling_sum = str(ctx_3tier.get("rolling_summary") or "").strip()
+        mems = self.agent.state.list_memories()[:15]
+        mem_block = "\n".join(f"- {m['key']}: {m['value']}" for m in mems)
         now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST (%A)")
         planner_prompt = f"""You are the B.R.O. Phase-1A Planner. Output ONLY valid JSON matching the schema below. Do NOT execute tools.
 
 Current Time: {now_ist}
 Live Device Registry & MODEL_PROFILE:
 {json.dumps(reg, ensure_ascii=False)}
+
+User Profile & Persistent Rules (brain/user.md):
+{user_md or "(none)"}
+
+Long-Term Memories (bro_state.db):
+{mem_block or "(none)"}
+
+Session Summary:
+{rolling_sum or "(none)"}
 
 Recent Artifacts (resolve "that last screenshot", "that receipt", "the file you just sent" directly from here without re-taking/re-searching):
 {json.dumps(recent_arts, ensure_ascii=False)}
@@ -292,6 +306,7 @@ Required JSON Schema:
   "is_persistent_rule": false,
   "rule_action": "add | delete | none",
   "rule_text": null,
+  "direct_reply": "string or null (ONLY fill this with the final natural reply in Tamil/English when NO tools are needed, i.e., action is answer_directly; otherwise null)",
   "steps": [
     {{
       "id": 1,
@@ -1097,7 +1112,7 @@ Required JSON Schema:
             f"User Question: {message or 'Analyze and summarize the attached file(s).'}\n\n"
             + "\n\n".join(extracted_blocks)
         )
-        sys_inst = self.agent._build_system_instruction(query=message)
+        sys_inst = self.agent._build_system_instruction(query=message, session_id=session_id)
         try:
             if provider == "deepseek":
                 user_content = build_user_multimodal_content(prompt_txt, all_images)
@@ -1186,6 +1201,7 @@ Required JSON Schema:
         session_id: str,
         turn_id: str,
         max_steps: int = 12,
+        provider: str = "deepseek",
     ) -> dict[str, Any]:
         """Single-model closed-loop tool-calling harness (Read -> Plan -> Execute -> Observe/Validate -> Retry)."""
         history = self.agent._load_clean_history(session_id, limit=6)
@@ -1201,7 +1217,7 @@ Required JSON Schema:
         reg = self.registry.snapshot(active_provider="deepseek")
         recent_arts = self.agent.bro_db.get_recent_artifacts(limit=5, session_id=session_id)
         now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST (%A)")
-        sys_inst = self.agent._build_system_instruction(query=message)
+        sys_inst = self.agent._build_system_instruction(query=message, session_id=session_id)
         try:
             _pb = _fts_playbook_block() if _fts_playbook_block else ""
         except Exception:
@@ -1222,34 +1238,56 @@ Operating Rules:
 2. For bro_state.db SQLite queries/updates/deletes, the ONLY Pi DB is `/home/tony/bro-pi/bro_state.db` (`plans`: `plan_id, title, event_time, source, status, conflict_with, details_json, reminded, created_at`; `memories`: `id, key, value, category, source_agent, updated_at`).
 3. If a tool fails (SQLite error, syntax error, empty search), inspect (`PRAGMA table_info`, `ls`, `refresh_bucket`), fix your command (use `python3 << 'EOF'` heredoc for complex scripts), and re-verify before replying.
 4. NEVER claim an action succeeded unless the tool returned `status == "ok"` and verified the change.
-5. Keep final voice/chat replies concise, natural, and in the user's language (Tamil or English)."""
+5. NEVER stop mid-task or reply "I will check X next" / "அடுத்து X-ல பார்க்கிறேன்" — finish ALL tool calls in this turn before replying.
+6. Keep final voice/chat replies concise, natural, and in the user's language (Tamil or English)."""
 
         convo: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         convo.extend(hist_msgs)
         convo.append({"role": "user", "content": message})
 
-        client = self.deepseek._get_client()
+        if provider == "nvidia":
+            nv_key, nv_mod = self.agent.bro_db.get_nvidia_config()
+            llm_wrapper: DeepSeekClient = NvidiaNimClient(api_key=nv_key, model_id=nv_mod)
+        else:
+            llm_wrapper = self.deepseek
+        client = llm_wrapper._get_client()
         tools = self._unified_tools_schema()
         step_results: dict[int, dict[str, Any]] = {}
         err_counts: dict[str, int] = {}
+        import re
         step_seq = 0
         final_reply = ""
+        promise_nudges = 0
+        promise_re = re.compile(
+            r"(i will check|i'll check|let me check|next i will|checking now|will check next|அடுத்து\b|தேடுறேன்|பார்க்கிறேன்|செக் பண்றேன்)",
+            re.IGNORECASE,
+        )
 
         for round_idx in range(max_steps):
             kwargs: dict[str, Any] = {
-                "model": self.deepseek.MODEL_ID,
+                "model": llm_wrapper.MODEL_ID,
                 "messages": convo,
                 "tools": tools,
                 "max_tokens": 4096,
                 "temperature": 0.2,
-                "reasoning_effort": "low",
-                "extra_body": {"thinking": {"type": "enabled"}},
             }
+            if provider != "nvidia":
+                kwargs["reasoning_effort"] = "low"
+                kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
             resp = await asyncio.to_thread(client.chat.completions.create, **kwargs)
             msg = resp.choices[0].message
             tool_calls = getattr(msg, "tool_calls", None) or []
             if not tool_calls:
-                final_reply = (getattr(msg, "content", None) or "").strip()
+                draft = (getattr(msg, "content", None) or "").strip()
+                if promise_nudges < 2 and round_idx < max_steps - 1 and draft and promise_re.search(draft):
+                    promise_nudges += 1
+                    convo.append({"role": "assistant", "content": draft})
+                    convo.append({
+                        "role": "user",
+                        "content": "Do NOT stop or say 'I will check next'. Execute the next tool call RIGHT NOW and only reply once you have the verified final answer.",
+                    })
+                    continue
+                final_reply = draft
                 break
 
             assistant_entry: dict[str, Any] = {
@@ -1353,7 +1391,7 @@ Operating Rules:
             else:
                 convo.append({"role": "user", "content": "Provide the final concise response now based strictly on the verified tool results above."})
             final_reply = await asyncio.to_thread(
-                self.deepseek.chat_text,
+                llm_wrapper.chat_text,
                 convo,
                 thinking=False,
                 reasoning_effort=None,
@@ -1371,7 +1409,7 @@ Operating Rules:
             final_reply = _re.sub(r"<[｜|]DSML[｜|].*$", "", final_reply, flags=_re.DOTALL).strip()
         return {
             "ok": True,
-            "reply": final_reply or json.dumps(step_results, default=str, ensure_ascii=False)[:1000],
+            "reply": final_reply or self._format_safe_fallback_reply(step_results),
             "estimated_inr": 0.0,
             "citations": cits,
             "images": imgs,
@@ -1388,14 +1426,14 @@ Operating Rules:
             return await self._handle_attached_turn(message, attachment_ids, provider)
         if turn_id and is_watch_followup:
             self._is_watch_followup_turn[turn_id] = True
-        if provider == "deepseek":
+        if provider in ("deepseek", "nvidia"):
             try:
-                return await self._run_unified_deepseek_loop(message, session_id, turn_id)
+                return await self._run_unified_deepseek_loop(message, session_id, turn_id, provider=provider)
             except DeepSeekConfigError as exc:
                 return {"ok": False, "reply": "", "error": str(exc)}
             except Exception as exc:
                 if "AuthenticationError" in type(exc).__name__ or "401" in str(exc):
-                    return {"ok": False, "reply": "", "error": f"DeepSeek API authentication failed (401): {exc}"}
+                    return {"ok": False, "reply": "", "error": f"{provider.upper()} API authentication failed (401): {exc}"}
                 raise
         try:
             plan = await self._plan_turn(message, session_id)
@@ -1489,23 +1527,39 @@ Operating Rules:
         ) -> bool:
             if not batch_steps or not batch_res:
                 return False
-            # If any step errored (other than DEVICE_OFFLINE), always replan
+            # Replan only when a step actually failed (and the device is not offline)
             for r in batch_res.values():
                 if isinstance(r, dict) and r.get("status") != "ok":
-                    if r.get("error_type") != "DEVICE_OFFLINE":
-                        return True
-                    return False
-            # Fast-path: simple single-round actions that succeeded don't need extra validator LLM round
-            if round_num == 1 and all((s.get("action") in _fast_read_actions) for s in batch_steps):
-                return False
-            # For shell/file/PC/phone/search actions or recovery rounds, validate whether the goal is fully met
-            return True
+                    return r.get("error_type") != "DEVICE_OFFLINE"
+            return False
 
         steps = plan.get("steps") or []
+        direct_reply = str(plan.get("direct_reply") or "").strip()
+        is_direct_only = (
+            bool(direct_reply)
+            and (
+                not steps
+                or (len(steps) == 1 and str(steps[0].get("action") or "") == "answer_directly")
+            )
+        )
+        if is_direct_only:
+            if turn_id:
+                self._is_watch_followup_turn.pop(turn_id, None)
+            return {
+                "ok": True,
+                "reply": direct_reply,
+                "estimated_inr": 0.0,
+                "citations": [],
+                "images": [],
+                "attachments": [],
+                "plan": plan,
+                "step_results": {},
+            }
+
         results: dict[int, dict[str, Any]] = await _run_steps_batch(steps, offset=0)
         trace: list[dict[str, Any]] = [{"round": 1, "steps": steps, "results": results}]
 
-        max_replan_rounds = 4  # 1 initial + up to 4 subplan/validation rounds = 5 total attempts
+        max_replan_rounds = 2  # 1 initial + up to 2 recovery rounds = 3 total attempts (fits 70s client timeout)
         for r_idx in range(1, max_replan_rounds + 1):
             last_round = trace[-1]
             if not _needs_validate_or_replan(last_round["results"], last_round["steps"], r_idx):
@@ -1539,9 +1593,10 @@ Rules:
 - If the user asked about the active model, provider, max tool steps, or settings, answer directly from Runtime Config.
 - NEVER tell the user a device is offline or ask them to turn on PC/UPS UNLESS `error_type == "DEVICE_OFFLINE"`.
 - For `EXECUTION_TIMEOUT`, `INVALID_PATH`, or `CONTRACT_ERROR`, explain the exact cause and next step clearly (the device IS online).
+- NEVER say 'I will check X next' or 'அடுத்து X-ல பார்க்கிறேன்' — there is NO background continuation after this reply. Summarize only what was already checked and found.
 - NEVER ask the user for permission to continue a read-only search/lookup (e.g. 'தொடர்ந்து சர்ச் பண்ணட்டுமா?'). Only ask confirmation for irreversible/financial actions."""
         cfg = types.GenerateContentConfig(
-            system_instruction=self.agent._build_system_instruction(query=message),
+            system_instruction=self.agent._build_system_instruction(query=message, session_id=session_id),
             temperature=0.3,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
@@ -1552,7 +1607,7 @@ Rules:
                 reply = await asyncio.to_thread(
                     self.deepseek.chat_text,
                     [
-                        {"role": "system", "content": self.agent._build_system_instruction(query=message)},
+                        {"role": "system", "content": self.agent._build_system_instruction(query=message, session_id=session_id)},
                         {"role": "user", "content": user_msg_content},
                     ],
                     thinking=False,
@@ -1576,7 +1631,7 @@ Rules:
             reply = ""
 
         if not reply:
-            reply = json.dumps(results, default=str, ensure_ascii=False)[:1000]
+            reply = self._format_safe_fallback_reply(results)
 
         if turn_id:
             self._is_watch_followup_turn.pop(turn_id, None)
@@ -1593,3 +1648,30 @@ Rules:
             "plan": plan,
             "step_results": results,
         }
+
+    @staticmethod
+    def _format_safe_fallback_reply(results: dict[int, dict[str, Any]]) -> str:
+        """Build a concise human-readable fallback without dumping raw JSON/code blobs."""
+        if not results:
+            return "No steps were executed. Please try rephrasing your request."
+        lines: list[str] = []
+        for sid, res in results.items():
+            if not isinstance(res, dict):
+                continue
+            status = str(res.get("status") or "unknown")
+            err = str(res.get("error_code") or "").strip()
+            data = res.get("data")
+            if isinstance(data, dict):
+                snippet = str(data.get("output") or data.get("reply") or data.get("note") or data.get("error") or "").strip()
+            else:
+                snippet = str(data or "").strip()
+            # Strip long code/JSON blocks from fallback text
+            if snippet.startswith("{") or snippet.startswith("[") or "```" in snippet:
+                snippet = ""
+            snippet = " ".join(snippet.split())[:180]
+            if status == "ok":
+                lines.append(f"Step {sid}: {snippet or 'Completed.'}")
+            else:
+                reason = err or "failed"
+                lines.append(f"Step {sid} ({reason}): {snippet or 'Unable to complete.'}")
+        return "\n".join(lines[:4]) if lines else "Task finished, but no summary text was generated."

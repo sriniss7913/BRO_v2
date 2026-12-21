@@ -25,13 +25,13 @@ class RemoteAgentRouter(
     private val appContext: Context? = null,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(6500, TimeUnit.MILLISECONDS)
-        .readTimeout(65, TimeUnit.SECONDS)
-        .callTimeout(70, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .callTimeout(125, TimeUnit.SECONDS)
         .build(),
     private val pcFailoverClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(3500, TimeUnit.MILLISECONDS)
-        .readTimeout(50, TimeUnit.SECONDS)
-        .callTimeout(55, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .callTimeout(95, TimeUnit.SECONDS)
         .build(),
     private val healthClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(2000, TimeUnit.MILLISECONDS)
@@ -39,8 +39,8 @@ class RemoteAgentRouter(
         .build(),
     private val piExtendedClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(6500, TimeUnit.MILLISECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .callTimeout(185, TimeUnit.SECONDS)
         .build(),
     private val gson: Gson = Gson()
 ) {
@@ -415,7 +415,7 @@ class RemoteAgentRouter(
 
     private fun isFailoverEligible(res: RouteChatResult): Boolean =
         !res.ok && !res.cancelled && !res.authError &&
-            (res.error == null || !res.error.startsWith("HTTP 4"))
+            (res.error == null || (!res.error.startsWith("HTTP 4") && !res.error.startsWith("HTTP 5")))
 
     private fun buildFailoverMessage(rawMessage: String): String {
         val userMd = brainSync?.getUserProfile()?.trim().orEmpty()

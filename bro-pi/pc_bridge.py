@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import httpx
@@ -19,21 +20,40 @@ class PCBridge:
         self.state = state
         self.ssh = PCSSHTools(config)
 
+    def _candidate_pc_urls(self) -> list[str]:
+        urls: list[str] = []
+        primary = (self.config.pc_agent_url or "").strip().rstrip("/")
+        if primary:
+            urls.append(primary)
+        for extra in os.getenv("PC_AGENT_FALLBACK_URLS", "http://100.127.60.87:8766").split(","):
+            u = extra.strip().rstrip("/")
+            if u and u not in urls:
+                urls.append(u)
+        return urls
+
+    def _active_pc_url(self) -> str:
+        return getattr(self, "_last_online_pc_url", "") or (self.config.pc_agent_url or "").rstrip("/")
+
     def check_pc_status(self) -> dict[str, Any]:
-        """Fast 1.5s /health check against PC_AGENT_URL."""
-        url = self.config.pc_agent_url
-        if not url:
+        """Fast 1.5s /health check against PC_AGENT_URL and fallback laptop agent(s)."""
+        candidates = self._candidate_pc_urls()
+        if not candidates:
             return {"online": False, "reason": "PC_AGENT_URL not configured"}
-        try:
-            with httpx.Client(timeout=self.config.pc_health_timeout_sec) as client:
-                resp = client.get(f"{url}/health")
-            return {
-                "online": resp.status_code == 200,
-                "status_code": resp.status_code,
-                "url": url,
-            }
-        except Exception as exc:
-            return {"online": False, "reason": str(exc), "url": url}
+        last_err = ""
+        for url in candidates:
+            try:
+                with httpx.Client(timeout=self.config.pc_health_timeout_sec) as client:
+                    resp = client.get(f"{url}/health")
+                if resp.status_code == 200:
+                    self._last_online_pc_url = url
+                    return {
+                        "online": True,
+                        "status_code": resp.status_code,
+                        "url": url,
+                    }
+            except Exception as exc:
+                last_err = str(exc)
+        return {"online": False, "reason": last_err or "All PC/laptop agents offline", "url": candidates[0]}
 
     def delegate_to_pc(
         self,
@@ -56,7 +76,7 @@ class PCBridge:
                 task_timeout = getattr(self.config, "pc_task_timeout_sec", 120.0)
                 with httpx.Client(timeout=httpx.Timeout(task_timeout, connect=5.0)) as client:
                     resp = client.post(
-                        f"{self.config.pc_agent_url}/run-task",
+                        f"{self._active_pc_url()}/run-task",
                         headers=headers,
                         json={"task": task, "critical": critical},
                     )
@@ -94,3 +114,65 @@ class PCBridge:
             "queued": False,
             "message": "Windows PC is currently powered off.",
         }
+
+    def _pc_headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if self.config.pc_agent_token:
+            headers["Authorization"] = f"Bearer {self.config.pc_agent_token}"
+        return headers
+
+    def _ensure_pc_online(self) -> dict[str, Any]:
+        status = self.check_pc_status()
+        if not status.get("online"):
+            heal = self.ssh.pc_ssh_ensure_agent(restart=False)
+            if heal.get("ok"):
+                status = self.check_pc_status()
+        return status
+
+    def list_agy_projects(self) -> dict[str, Any]:
+        status = self._ensure_pc_online()
+        if not status.get("online"):
+            return {"ok": False, "pc_online": False, "projects": [], "error": "Windows PC is offline."}
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.get(f"{self._active_pc_url()}/agy/projects", headers=self._pc_headers())
+            return resp.json() if resp.status_code == 200 else {"ok": False, "error": resp.text}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def start_agy_job(self, repo_path: str, prompt: str, conversation_id: str | None = None) -> dict[str, Any]:
+        status = self._ensure_pc_online()
+        if not status.get("online"):
+            return {"ok": False, "pc_online": False, "error": "Windows PC is offline."}
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.post(
+                    f"{self._active_pc_url()}/agy/start",
+                    headers=self._pc_headers(),
+                    json={"repo_path": repo_path, "prompt": prompt, "conversation_id": conversation_id or ""},
+                )
+            return resp.json() if resp.status_code == 200 else {"ok": False, "error": resp.text}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def get_agy_job_status(self, job_id: str) -> dict[str, Any]:
+        status = self.check_pc_status()
+        if not status.get("online"):
+            return {"ok": False, "pc_online": False, "error": "Windows PC is offline."}
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.get(f"{self._active_pc_url()}/agy/status/{job_id}", headers=self._pc_headers())
+            return resp.json() if resp.status_code == 200 else {"ok": False, "error": resp.text}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def stop_agy_job(self, job_id: str) -> dict[str, Any]:
+        status = self.check_pc_status()
+        if not status.get("online"):
+            return {"ok": False, "pc_online": False, "error": "Windows PC is offline."}
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                resp = client.post(f"{self._active_pc_url()}/agy/stop/{job_id}", headers=self._pc_headers())
+            return resp.json() if resp.status_code == 200 else {"ok": False, "error": resp.text}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}

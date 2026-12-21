@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import shutil
 import subprocess
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -19,6 +22,206 @@ class AntigravitySupervisor:
 
     def __init__(self, config: JarvisConfig) -> None:
         self.config = config
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._jobs_dir = Path.home() / ".jarvis_pc" / "agy_jobs"
+        self._jobs_dir.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _resolve_agy_bin() -> str | None:
+        found = shutil.which("agy")
+        if found:
+            return found
+        fallback = Path.home() / "AppData" / "Local" / "agy" / "bin" / "agy.exe"
+        return str(fallback) if fallback.is_file() else None
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": p.name,
+                "path": str(p),
+                "exists": p.is_dir(),
+            }
+            for p in self.config.allowed_workspaces
+        ]
+
+    def start_async_job(
+        self,
+        repo_path: str | Path,
+        task_prompt: str,
+        conversation_id: str | None = None,
+        mode: str = "accept-edits",
+    ) -> dict[str, Any]:
+        """Launch `agy -p ... --output-format json` detached in the background."""
+        target = Path(repo_path).expanduser().resolve()
+        if not self.config.is_path_in_workspace(target):
+            raise SafetyError(f"Repository path outside ALLOWED_WORKSPACES: {target}")
+        if not target.is_dir():
+            return {"ok": False, "error": f"Directory does not exist: {target}"}
+
+        agy_bin = self._resolve_agy_bin()
+        if not agy_bin:
+            return {"ok": False, "error": "agy CLI binary not found on jarvis-pc."}
+
+        job_id = f"agy_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        log_path = self._jobs_dir / f"{job_id}.log"
+
+        cmd = [
+            agy_bin,
+            "-p",
+            task_prompt,
+            "--output-format",
+            "json",
+            "--mode",
+            mode or "accept-edits",
+            "--dangerously-skip-permissions",
+        ]
+        if conversation_id and conversation_id.strip():
+            cmd.extend(["--conversation", conversation_id.strip()])
+
+        env = os.environ.copy()
+        env["AGY_CLI_NONINTERACTIVE_HEADLESS"] = "true"
+        env["PYTHONUTF8"] = "1"
+
+        log_fh = open(log_path, "w", encoding="utf-8", errors="replace")
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(target),
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            env=env,
+            creationflags=creationflags,
+        )
+
+        self._jobs[job_id] = {
+            "job_id": job_id,
+            "pid": proc.pid,
+            "proc": proc,
+            "log_fh": log_fh,
+            "log_path": log_path,
+            "repo_path": str(target),
+            "project_name": target.name,
+            "prompt": task_prompt,
+            "conversation_id": (conversation_id or "").strip() or None,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "status": "running",
+            "returncode": None,
+        }
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "pid": proc.pid,
+            "repo_path": str(target),
+            "project_name": target.name,
+            "status": "running",
+            "started_at": self._jobs[job_id]["started_at"],
+        }
+
+    def get_job_status(self, job_id: str) -> dict[str, Any]:
+        job = self._jobs.get(job_id)
+        if not job:
+            return {"ok": False, "error": f"Unknown AGY job_id: {job_id}"}
+
+        proc: subprocess.Popen[Any] = job["proc"]
+        rc = proc.poll()
+        if rc is None:
+            status = "running" if job["status"] != "stopped" else "stopped"
+        else:
+            if job.get("log_fh") and not job["log_fh"].closed:
+                try:
+                    job["log_fh"].close()
+                except Exception:
+                    pass
+            if job["status"] == "stopped":
+                status = "stopped"
+            else:
+                status = "completed" if rc == 0 else "failed"
+            job["status"] = status
+            job["returncode"] = rc
+
+        log_path: Path = job["log_path"]
+        raw_log = ""
+        if log_path.is_file():
+            try:
+                raw_log = log_path.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                raw_log = ""
+
+        tail = raw_log[-3000:] if raw_log else ""
+        parsed_reply = ""
+        new_conv_id = job.get("conversation_id")
+        if status in ("completed", "failed") and raw_log.strip():
+            for line in reversed(raw_log.strip().splitlines()):
+                line_s = line.strip()
+                if line_s.startswith("{") and line_s.endswith("}"):
+                    try:
+                        obj = json.loads(line_s)
+                        parsed_reply = (
+                            obj.get("result")
+                            or obj.get("response")
+                            or obj.get("text")
+                            or obj.get("message")
+                            or ""
+                        )
+                        cid = obj.get("conversation_id") or obj.get("conversationId") or obj.get("session_id")
+                        if cid:
+                            new_conv_id = str(cid)
+                            job["conversation_id"] = new_conv_id
+                        break
+                    except Exception:
+                        pass
+
+        diff_stat = ""
+        if status in ("completed", "failed"):
+            try:
+                dp = subprocess.run(
+                    ["git", "diff", "--stat"],
+                    cwd=job["repo_path"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    check=False,
+                )
+                if dp.returncode == 0:
+                    diff_stat = dp.stdout.strip()
+            except Exception:
+                pass
+
+        return {
+            "ok": True,
+            "job_id": job_id,
+            "pid": job["pid"],
+            "repo_path": job["repo_path"],
+            "project_name": job["project_name"],
+            "status": status,
+            "returncode": rc,
+            "started_at": job["started_at"],
+            "conversation_id": new_conv_id,
+            "reply": parsed_reply or tail[-2000:],
+            "log_tail": tail,
+            "diff_stat": diff_stat,
+        }
+
+    def stop_job(self, job_id: str) -> dict[str, Any]:
+        job = self._jobs.get(job_id)
+        if not job:
+            return {"ok": False, "error": f"Unknown AGY job_id: {job_id}"}
+        proc: subprocess.Popen[Any] = job["proc"]
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+        job["status"] = "stopped"
+        if job.get("log_fh") and not job["log_fh"].closed:
+            try:
+                job["log_fh"].close()
+            except Exception:
+                pass
+        return {"ok": True, "job_id": job_id, "status": "stopped"}
 
     def _run_tool(self, args: list[str], cwd: Path, timeout_sec: int = 120) -> subprocess.CompletedProcess[str]:
         return subprocess.run(

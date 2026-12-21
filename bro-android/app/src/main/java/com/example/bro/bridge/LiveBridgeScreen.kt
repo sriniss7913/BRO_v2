@@ -16,6 +16,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -159,6 +160,11 @@ fun LiveBridgeScreen(
     val isSpeaking by speech.isSpeaking.collectAsState()
     val geminiLiveConnected by geminiLiveClient.isConnected.collectAsState()
     val geminiLiveSpeaking by geminiLiveClient.isModelSpeaking.collectAsState()
+    val broLiveConnected by BroLiveService.isConnected.collectAsState()
+    val broLiveSpeaking by BroLiveService.isModelSpeaking.collectAsState()
+    val broLiveEnabled by BroLiveService.isRunning.collectAsState()
+    val broWakeListening by BroLiveService.isWakeListening.collectAsState()
+    val broLiveStatus by BroLiveService.statusText.collectAsState()
     val partialText by speech.partialText.collectAsState()
     val missingLang by speech.missingLanguage.collectAsState()
     val speechErr by speech.speechError.collectAsState()
@@ -187,6 +193,11 @@ fun LiveBridgeScreen(
     var pendingPhotoPrompt by remember { mutableStateOf<String?>(null) }
     var pendingAdbFallback by remember { mutableStateOf<String?>(null) }
     var showPiSshDialog by remember { mutableStateOf(false) }
+    var showWakeWordDialog by remember { mutableStateOf(false) }
+    var wakeWordEnabled by remember { mutableStateOf(config.wakeWordEnabled) }
+    var wakeWordPhrase by remember { mutableStateOf(config.wakeWordPhrase) }
+    var wakeVoiceMatchEnabled by remember { mutableStateOf(config.wakeWordVoiceMatchEnabled) }
+    var hasEnrolledVoiceprint by remember { mutableStateOf(config.wakeWordVoiceprint.isNotBlank()) }
     var showControlsPanel by remember { mutableStateOf(false) }
     var showAudioTuningDialog by remember { mutableStateOf(false) }
     var vadSensitivityFactor by remember { mutableStateOf(config.vadSensitivityFactor) }
@@ -210,6 +221,31 @@ fun LiveBridgeScreen(
     var piSshBusy by remember { mutableStateOf(false) }
     var piSshOutput by remember { mutableStateOf("Tap Status, Restart Pi, or Logs to connect to ${config.piSshUser}@${config.piSshHost}.") }
     val turns = remember { mutableStateListOf<TurnEntity>() }
+    val chatCompletedEvent by (wsClient?.chatCompletedEvent ?: remember { kotlinx.coroutines.flow.MutableStateFlow<org.json.JSONObject?>(null) }).collectAsState()
+    LaunchedEffect(chatCompletedEvent) {
+        val ev = chatCompletedEvent ?: return@LaunchedEffect
+        val tid = ev.optString("turn_id", "").trim()
+        val reply = ev.optString("reply", "").trim()
+        val sid = ev.optString("session_id", "").trim()
+        if (tid.isBlank() || reply.isBlank()) return@LaunchedEffect
+        if (sid.isNotBlank() && sid != config.sessionId) return@LaunchedEffect
+        val replyTurnId = "$tid-reply"
+        if (activeTurnId == tid && isBusy) return@LaunchedEffect
+        if (turns.none { it.turnId == replyTurnId }) {
+            val replyEntity = syncRepo.recordTurn(
+                turnId = replyTurnId,
+                sessionId = config.sessionId,
+                sourceAgent = "pi_bro",
+                targetAgent = "phone_s24",
+                role = "assistant",
+                text = reply,
+                syncedToPi = 1
+            )
+            turns.add(replyEntity)
+            statusBanner = null
+            speech.speak(reply)
+        }
+    }
 
     LaunchedEffect(latestReminder) {
         val rem = latestReminder ?: return@LaunchedEffect
@@ -255,7 +291,10 @@ fun LiveBridgeScreen(
     DisposableEffect(lifecycleOwner) {
         val obs = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) {
-                liveSessionActive = false
+                if (broLiveEnabled) {
+            BroLiveService.stop(context)
+        }
+        liveSessionActive = false
                 if (geminiLiveEnabled) {
                     geminiLiveClient.stop()
                     geminiLiveEnabled = false
@@ -301,6 +340,69 @@ fun LiveBridgeScreen(
         }
     }
 
+    LaunchedEffect(broLiveStatus) {
+        broLiveStatus?.let { statusBanner = it }
+    }
+
+    LaunchedEffect(isBusy, phoneTaskRunning, wsLiveSteps) {
+        val hasApproval = wsLiveSteps.any { it.status == "awaiting_approval" }
+        if (!isBusy && !phoneTaskRunning && !hasApproval && wsLiveSteps.isNotEmpty()) {
+            wsClient?.clearSteps()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        BroLiveService.transcripts.collect { ent ->
+            if (turns.none { it.turnId == ent.turnId }) {
+                turns.add(ent)
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        BroLiveService.switchToDefaultEvents.collect {
+            speech.speak("Switched to default mode")
+        }
+    }
+
+    fun exitBroLiveMode(speakConfirm: Boolean) {
+        BroLiveService.stop(context)
+        statusBanner = "Switched to Default Mode (TTS + Flash-Lite)."
+        if (speakConfirm) {
+            speech.speak("Switched to default mode")
+        }
+    }
+
+    fun enterBroLiveMode() {
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            statusBanner = "Microphone permission is required for B.R.O. Live."
+            return
+        }
+        if (geminiLiveEnabled) {
+            geminiLiveClient.stop()
+            geminiLiveEnabled = false
+            speech.setCommunicationAudioMode(false)
+        }
+        liveSessionActive = false
+        speech.stopVadLoop()
+        speech.cancelListening()
+        speech.stopSpeaking()
+        val targetBase = if (routeMode == BridgeRouteMode.ROUTE_PC) config.pcUrl else config.piUrl
+        val targetAgentName = if (routeMode == BridgeRouteMode.ROUTE_PC) "pc_worker" else "pi_bro"
+        statusBanner = "Connecting to B.R.O. Live AEC Beta ($targetAgentName)..."
+        BroLiveService.start(
+            context = context,
+            baseHttpUrl = targetBase,
+            token = config.pcAgentToken,
+            sessionId = config.sessionId,
+            targetAgent = targetAgentName
+        )
+    }
+
     fun exitGeminiLiveMode(speakConfirm: Boolean) {
         geminiLiveClient.stop()
         geminiLiveEnabled = false
@@ -319,6 +421,9 @@ fun LiveBridgeScreen(
         if (!hasMic) {
             statusBanner = "Microphone permission is required for Gemini Live."
             return
+        }
+        if (broLiveEnabled) {
+            BroLiveService.stop(context)
         }
         liveSessionActive = false
         speech.stopVadLoop()
@@ -376,6 +481,12 @@ fun LiveBridgeScreen(
     fun cancelAll() {
         if (geminiLiveEnabled) {
             exitGeminiLiveMode(speakConfirm = false)
+        }
+        if (broLiveEnabled) {
+            exitBroLiveMode(speakConfirm = false)
+        }
+        if (broLiveEnabled) {
+            BroLiveService.stop(context)
         }
         liveSessionActive = false
         speech.stopVadLoop()
@@ -680,7 +791,13 @@ fun LiveBridgeScreen(
                     return@launch
                 }
                 if (!result.ok) {
-                    statusBanner = "Error (${result.targetAgent}): ${result.error ?: "unreachable"}"
+                    val isTimeout = (result.error ?: "").contains("timeout", ignoreCase = true) ||
+                        (result.error ?: "").contains("timed out", ignoreCase = true)
+                    statusBanner = if (isTimeout && result.targetAgent == "pi_bro") {
+                        "Pi is still finishing this task in background — reply will arrive over WebSocket."
+                    } else {
+                        "Error (${result.targetAgent}): ${result.error ?: "unreachable"}"
+                    }
                     return@launch
                 }
 
@@ -744,10 +861,11 @@ fun LiveBridgeScreen(
                     text = replyText,
                     syncedToPi = if (result.targetAgent == "pi_bro") 1 else 0
                 )
-                turns.add(replyEntity)
+                if (turns.none { it.turnId == replyEntity.turnId }) {
+                    turns.add(replyEntity)
+                    speech.speak(cleanReply)
+                }
                 syncRepo.flushPendingTurns(config.sessionId)
-                // Speak only once for the final reply
-                speech.speak(cleanReply)
             } finally {
                 runCatching { syncRepo.flushPendingTurns(config.sessionId) }
                 progressJob.cancel()
@@ -831,7 +949,13 @@ fun LiveBridgeScreen(
                     return@launch
                 }
                 if (!result.ok) {
-                    statusBanner = "Error (${result.targetAgent}): ${result.error ?: "unreachable"}"
+                    val isTimeout = (result.error ?: "").contains("timeout", ignoreCase = true) ||
+                        (result.error ?: "").contains("timed out", ignoreCase = true)
+                    statusBanner = if (isTimeout && result.targetAgent == "pi_bro") {
+                        "Pi is still finishing this task in background — reply will arrive over WebSocket."
+                    } else {
+                        "Error (${result.targetAgent}): ${result.error ?: "unreachable"}"
+                    }
                     return@launch
                 }
                 if (result.fellBackToPi) {
@@ -894,9 +1018,11 @@ fun LiveBridgeScreen(
                     text = replyText,
                     syncedToPi = 1
                 )
-                turns.add(replyEntity)
+                if (turns.none { it.turnId == replyEntity.turnId }) {
+                    turns.add(replyEntity)
+                    speech.speak(cleanReply)
+                }
                 syncRepo.flushPendingTurns(config.sessionId)
-                speech.speak(cleanReply)
             } finally {
                 runCatching { syncRepo.flushPendingTurns(config.sessionId) }
                 progressJob.cancel()
@@ -1027,7 +1153,10 @@ fun LiveBridgeScreen(
                 startOfflineOrSystemStt()
             }
         } else {
-            liveSessionActive = false
+            if (broLiveEnabled) {
+            BroLiveService.stop(context)
+        }
+        liveSessionActive = false
             statusBanner = "Microphone permission is required for voice input."
         }
     }
@@ -1070,8 +1199,8 @@ fun LiveBridgeScreen(
 
     val orbPhase = when {
         isBusy || phoneTaskRunning -> OrbPhase.THINKING
-        isSpeaking || geminiLiveSpeaking -> OrbPhase.SPEAKING
-        isListening || geminiLiveConnected -> OrbPhase.LISTENING
+        isSpeaking || geminiLiveSpeaking || broLiveSpeaking -> OrbPhase.SPEAKING
+        isListening || geminiLiveConnected || broLiveConnected -> OrbPhase.LISTENING
         else -> OrbPhase.IDLE
     }
 
@@ -1173,9 +1302,13 @@ fun LiveBridgeScreen(
                                 vadModeEnabled = false
                                 config.vadTestMode = false
                                 if (geminiLiveEnabled) exitGeminiLiveMode(speakConfirm = false)
+                                if (broLiveEnabled) exitBroLiveMode(speakConfirm = false)
                                 speech.stopVadLoop()
                             }
-                            liveSessionActive = false
+                            if (broLiveEnabled) {
+            BroLiveService.stop(context)
+        }
+        liveSessionActive = false
                             whisperClient.stopListening()
                             speech.cancelListening()
                         },
@@ -1205,7 +1338,10 @@ fun LiveBridgeScreen(
                                 whisperModeEnabled = false
                                 config.whisperMode = false
                             }
-                            liveSessionActive = false
+                            if (broLiveEnabled) {
+            BroLiveService.stop(context)
+        }
+        liveSessionActive = false
                             speech.stopVadLoop()
                             speech.cancelListening()
                         },
@@ -1222,6 +1358,35 @@ fun LiveBridgeScreen(
                             }
                         },
                         label = { Text("Gemini Live", fontSize = 11.sp) }
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    FilterChip(
+                        selected = broLiveEnabled,
+                        onClick = {
+                            if (broLiveEnabled) {
+                                exitBroLiveMode(speakConfirm = true)
+                            } else {
+                                enterBroLiveMode()
+                            }
+                        },
+                        label = {
+                            val labelText = when {
+                                broLiveSpeaking -> "B.R.O. Live (Speaking)"
+                                broLiveConnected -> "B.R.O. Live (Listening)"
+                                broLiveEnabled -> "B.R.O. Live (Connecting)"
+                                else -> "B.R.O. Live · AEC Beta"
+                            }
+                            Text(labelText, fontSize = 11.sp)
+                        }
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    FilterChip(
+                        selected = wakeWordEnabled || broWakeListening,
+                        onClick = { showWakeWordDialog = true },
+                        label = {
+                            val wLabel = if (wakeWordEnabled) "Wake: $wakeWordPhrase" else "Wake Word"
+                            Text(wLabel, fontSize = 11.sp)
+                        }
                     )
                 }
 
@@ -1313,7 +1478,7 @@ fun LiveBridgeScreen(
                 .padding(horizontal = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            items(turns, key = { it.turnId }) { turn ->
+            items(turns.distinctBy { it.turnId }, key = { it.turnId }) { turn ->
                 val isUser = turn.role == "user"
                 val nodeBadge = when (turn.sourceAgent) {
                     "pc_worker" -> "PC"
@@ -1407,8 +1572,13 @@ fun LiveBridgeScreen(
                     }
                 }
             }
-            if (isBusy || phoneTaskRunning || wsLiveSteps.isNotEmpty()) {
+            val hasApprovalStep = wsLiveSteps.any { it.status == "awaiting_approval" }
+            if (isBusy || phoneTaskRunning || hasApprovalStep) {
                 item(key = "__gemini_thinking__") {
+                    var detailsExpanded by remember { mutableStateOf(false) }
+                    LaunchedEffect(hasApprovalStep) {
+                        if (hasApprovalStep) detailsExpanded = true
+                    }
                     val pulse = rememberInfiniteTransition(label = "bro_thinking")
                     val alpha by pulse.animateFloat(
                         initialValue = 0.35f,
@@ -1419,22 +1589,39 @@ fun LiveBridgeScreen(
                         ),
                         label = "bro_thinking_alpha"
                     )
-                    val mergedSteps = buildList {
-                        wsLiveSteps.forEach { ws ->
-                            add(
-                                Triple(
-                                    "[${ws.device}] ${ws.title}" + (if (ws.detail.isNotBlank()) " — ${ws.detail}" else ""),
-                                    ws.status,
-                                    if (ws.status == "awaiting_approval") ws.jobId else null
+                    val mergedSteps = remember(wsLiveSteps, activeTaskSteps, phoneTaskRunning) {
+                        val raw = buildList {
+                            wsLiveSteps.forEach { ws ->
+                                add(
+                                    Triple(
+                                        "[${ws.device}] ${ws.title}" + (if (ws.detail.isNotBlank()) " — ${ws.detail}" else ""),
+                                        ws.status,
+                                        if (ws.status == "awaiting_approval") ws.jobId else null
+                                    )
                                 )
-                            )
-                        }
-                        if (phoneTaskRunning && activeTaskSteps.isEmpty() && wsLiveSteps.isEmpty()) {
-                            add(Triple("Running phone automation...", "running", null))
-                        } else {
-                            activeTaskSteps.forEach { st ->
-                                add(Triple(st.title, st.status, null))
                             }
+                            if (phoneTaskRunning && activeTaskSteps.isEmpty() && wsLiveSteps.isEmpty()) {
+                                add(Triple("Running phone automation...", "running", null))
+                            } else {
+                                activeTaskSteps.forEach { st ->
+                                    add(Triple(st.title, st.status, null))
+                                }
+                            }
+                        }
+                        // Deduplicate repeated step titles, keeping the latest status
+                        val byTitle = LinkedHashMap<String, Triple<String, String, String?>>()
+                        for (item in raw) {
+                            byTitle[item.first] = item
+                        }
+                        byTitle.values.toList().takeLast(6)
+                    }
+                    val headerLabel = remember(statusBanner, activeTaskTarget, wsLiveSteps) {
+                        val raw = statusBanner.orEmpty().trim()
+                        when {
+                            raw.isNotBlank() -> raw
+                            wsLiveSteps.isNotEmpty() -> wsLiveSteps.last().title
+                            activeTaskTarget == "pc_worker" -> "Executing on PC..."
+                            else -> "Executing on Pi..."
                         }
                     }
                     Surface(
@@ -1449,7 +1636,11 @@ fun LiveBridgeScreen(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = mergedSteps.isNotEmpty()) {
+                                        detailsExpanded = !detailsExpanded
+                                    }
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                                     Text(
@@ -1460,13 +1651,11 @@ fun LiveBridgeScreen(
                                     )
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        text = statusBanner.orEmpty().ifBlank {
-                                            wsLiveSteps.lastOrNull()?.title ?: "Thinking..."
-                                        },
+                                        text = headerLabel,
                                         color = Color(0xFF93C5FD).copy(alpha = alpha),
                                         fontSize = 12.sp,
                                         fontStyle = FontStyle.Italic,
-                                        maxLines = 2
+                                        maxLines = 1
                                     )
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1477,7 +1666,15 @@ fun LiveBridgeScreen(
                                             fontSize = 10.sp,
                                             fontFamily = FontFamily.Monospace
                                         )
-                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                    }
+                                    if (mergedSteps.isNotEmpty()) {
+                                        Text(
+                                            text = if (detailsExpanded) "▲" else "▼ ${mergedSteps.size}",
+                                            color = JarvisTextSecondary,
+                                            fontSize = 10.sp,
+                                            modifier = Modifier.padding(end = 6.dp)
+                                        )
                                     }
                                     IconButton(
                                         onClick = {
@@ -1495,45 +1692,29 @@ fun LiveBridgeScreen(
                                     }
                                 }
                             }
-                            if (mergedSteps.isNotEmpty()) {
+                            if (detailsExpanded && mergedSteps.isNotEmpty()) {
                                 Spacer(modifier = Modifier.height(6.dp))
                                 mergedSteps.forEach { (title, stStatus, approvalJobId) ->
                                     val isDone = stStatus == "done" || stStatus == "completed"
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(vertical = 2.dp)
                                     ) {
-                                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = if (isDone) "✓" else "●",
-                                                color = if (isDone) JarvisGreen else JarvisCyan,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text(
-                                                text = title,
-                                                color = if (isDone) JarvisTextSecondary else JarvisTextPrimary,
-                                                fontSize = 11.sp
-                                            )
-                                        }
-                                        IconButton(
-                                            onClick = {
-                                                cancelAll()
-                                                wsClient?.clearSteps()
-                                            },
-                                            modifier = Modifier.size(24.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Filled.Close,
-                                                contentDescription = "Cancel task",
-                                                tint = Color(0xFFFCA5A5),
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                        }
+                                        Text(
+                                            text = if (isDone) "✓" else "●",
+                                            color = if (isDone) JarvisGreen else JarvisCyan,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = title,
+                                            color = if (isDone) JarvisTextSecondary else JarvisTextPrimary,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier.weight(1f)
+                                        )
                                     }
                                     if (approvalJobId != null) {
                                         Row(
@@ -1861,6 +2042,176 @@ fun LiveBridgeScreen(
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 116.dp)
         )
+
+        if (showWakeWordDialog) {
+            var phraseInput by remember(showWakeWordDialog) { mutableStateOf(wakeWordPhrase) }
+            var enrollSamples by remember(showWakeWordDialog) { mutableStateOf<List<FloatArray>>(emptyList()) }
+            var isEnrolling by remember(showWakeWordDialog) { mutableStateOf(false) }
+            var enrollMsg by remember(showWakeWordDialog) {
+                mutableStateOf(
+                    if (hasEnrolledVoiceprint) "Voiceprint enrolled (3 samples). Only your voice triggers wake word."
+                    else "Optional: record 3 samples saying your wake phrase for Hey Google-style voice match."
+                )
+            }
+
+            AlertDialog(
+                onDismissRequest = { if (!isEnrolling) showWakeWordDialog = false },
+                title = { Text("Custom Wake Word (Offline)", fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = phraseInput,
+                            onValueChange = { phraseInput = it.uppercase() },
+                            label = { Text("Wake Phrase (e.g. HEY BRO)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Listen in background / locked", fontSize = 12.sp)
+                            Switch(
+                                checked = wakeWordEnabled,
+                                onCheckedChange = { checked ->
+                                    val hasMic = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (checked && !hasMic) {
+                                        enrollMsg = "Microphone permission is required."
+                                        return@Switch
+                                    }
+                                    val clean = phraseInput.trim().ifBlank { "HEY BRO" }
+                                    wakeWordPhrase = clean
+                                    config.wakeWordPhrase = clean
+                                    wakeWordEnabled = checked
+                                    config.wakeWordEnabled = checked
+                                    if (checked) {
+                                        val targetBase = if (routeMode == BridgeRouteMode.ROUTE_PC) config.pcUrl else config.piUrl
+                                        val targetAgentName = if (routeMode == BridgeRouteMode.ROUTE_PC) "pc_worker" else "pi_bro"
+                                        BroLiveService.startWakeWord(
+                                            context = context,
+                                            baseHttpUrl = targetBase,
+                                            token = config.pcAgentToken,
+                                            sessionId = config.sessionId,
+                                            targetAgent = targetAgentName
+                                        )
+                                    } else {
+                                        BroLiveService.stopWakeWord(context)
+                                    }
+                                }
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Only My Voice (Voice Match)", fontSize = 12.sp)
+                            Switch(
+                                checked = wakeVoiceMatchEnabled,
+                                enabled = hasEnrolledVoiceprint,
+                                onCheckedChange = { checked ->
+                                    wakeVoiceMatchEnabled = checked
+                                    config.wakeWordVoiceMatchEnabled = checked
+                                }
+                            )
+                        }
+                        Text(enrollMsg, fontSize = 11.sp, color = JarvisTextSecondary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                enabled = !isEnrolling && enrollSamples.size < 3,
+                                onClick = {
+                                    val hasMic = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (!hasMic) {
+                                        enrollMsg = "Microphone permission is required."
+                                        return@OutlinedButton
+                                    }
+                                    if (broWakeListening) BroLiveService.stopWakeWord(context)
+                                    isEnrolling = true
+                                    val nextIdx = enrollSamples.size + 1
+                                    enrollMsg = "Listening ($nextIdx/3)... Speak \"${phraseInput.trim().ifBlank { "HEY BRO" }}\" now!"
+                                    BroWakeWordEngine.recordEnrollmentSample { vp ->
+                                        scope.launch {
+                                            isEnrolling = false
+                                            if (vp == null) {
+                                                enrollMsg = "Too quiet — tap again and speak clearly ($nextIdx/3)."
+                                            } else {
+                                                val updated = enrollSamples + vp
+                                                enrollSamples = updated
+                                                if (updated.size >= 3) {
+                                                    val avg = BroWakeWordEngine.averageVoiceprints(updated)
+                                                    if (avg != null) {
+                                                        config.wakeWordVoiceprint = BroWakeWordEngine.serializeVoiceprint(avg)
+                                                        config.wakeWordVoiceMatchEnabled = true
+                                                        hasEnrolledVoiceprint = true
+                                                        wakeVoiceMatchEnabled = true
+                                                        enrollMsg = "3/3 samples saved! Voice Match enabled."
+                                                    }
+                                                } else {
+                                                    enrollMsg = "Saved ${updated.size}/3. Tap Record again for sample ${updated.size + 1}/3."
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text(
+                                    if (isEnrolling) "Recording..." else "Record (${enrollSamples.size}/3)",
+                                    fontSize = 11.sp
+                                )
+                            }
+                            if (hasEnrolledVoiceprint) {
+                                TextButton(onClick = {
+                                    config.wakeWordVoiceprint = ""
+                                    config.wakeWordVoiceMatchEnabled = false
+                                    hasEnrolledVoiceprint = false
+                                    wakeVoiceMatchEnabled = false
+                                    enrollSamples = emptyList()
+                                    enrollMsg = "Voiceprint cleared."
+                                }) {
+                                    Text("Clear Voice", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !isEnrolling,
+                        onClick = {
+                            val clean = phraseInput.trim().ifBlank { "HEY BRO" }
+                            wakeWordPhrase = clean
+                            config.wakeWordPhrase = clean
+                            if (wakeWordEnabled) {
+                                val targetBase = if (routeMode == BridgeRouteMode.ROUTE_PC) config.pcUrl else config.piUrl
+                                val targetAgentName = if (routeMode == BridgeRouteMode.ROUTE_PC) "pc_worker" else "pi_bro"
+                                BroLiveService.startWakeWord(
+                                    context = context,
+                                    baseHttpUrl = targetBase,
+                                    token = config.pcAgentToken,
+                                    sessionId = config.sessionId,
+                                    targetAgent = targetAgentName
+                                )
+                            }
+                            showWakeWordDialog = false
+                        }
+                    ) {
+                        Text("Save")
+                    }
+                },
+                dismissButton = {
+                    TextButton(enabled = !isEnrolling, onClick = { showWakeWordDialog = false }) {
+                        Text("Close")
+                    }
+                }
+            )
+        }
 
         if (showPiSshDialog) {
             AlertDialog(

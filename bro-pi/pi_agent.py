@@ -202,6 +202,63 @@ class BroPiAgent:
         self._active_session_id: str = "default"
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._refresh_capabilities_memory()
+
+    def _refresh_capabilities_memory(self) -> None:
+        """Auto-refresh installed scripts, timers, DB tables, and recent commits on startup."""
+        import sqlite3
+        import subprocess
+        try:
+            base = self.config.base_dir
+            scripts_dir = base / "scripts"
+            scripts = sorted(p.name for p in scripts_dir.iterdir() if p.is_file() and p.suffix in (".py", ".sh")) if scripts_dir.exists() else []
+            timers: list[str] = []
+            try:
+                t_out = subprocess.check_output(
+                    ["systemctl", "--user", "list-timers", "--all", "--no-pager"],
+                    text=True,
+                    timeout=2,
+                    stderr=subprocess.DEVNULL,
+                )
+                for ln in t_out.splitlines():
+                    if "bro-" in ln:
+                        toks = ln.split()
+                        unit = next((t for t in toks if t.startswith("bro-") and t.endswith(".timer")), "")
+                        if unit:
+                            timers.append(unit)
+            except Exception:
+                pass
+            commits: list[str] = []
+            try:
+                g_out = subprocess.check_output(
+                    ["git", "-C", str(base), "log", "-n", "5", "--oneline"],
+                    text=True,
+                    timeout=2,
+                    stderr=subprocess.DEVNULL,
+                )
+                commits = [ln.strip() for ln in g_out.splitlines() if ln.strip()]
+            except Exception:
+                pass
+            tables: list[str] = []
+            try:
+                with sqlite3.connect(self.config.bro_state_db_path) as conn:
+                    tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'memories_fts%'")]
+            except Exception:
+                pass
+            summary = (
+                f"Scripts: {', '.join(scripts) or 'none'} | "
+                f"Active Timers: {', '.join(sorted(set(timers))) or 'none'} | "
+                f"DB Tables: {', '.join(tables)} | "
+                f"Recent Commits: {'; '.join(commits) or 'none'}"
+            )
+            self.bro_db.upsert_memory(
+                key="bro_capabilities",
+                value=summary,
+                category="system",
+                source_agent="pi",
+            )
+        except Exception as exc:
+            logger.debug("Failed to refresh bro_capabilities: %s", exc)
 
     @staticmethod
     def _crawl_pi_files(bucket: str | None = None) -> list[dict[str, Any]]:
@@ -621,10 +678,10 @@ class BroPiAgent:
         )
         roots = ", ".join(str(r) for r in self.config.allowed_roots)
         parts = [
-            f"Current Local Date & Time: {now_str}",
             orch_prompt,
             ctx_3tier["prompt_block"],
             f"Allowed Pi/USB Roots: {roots}",
+            f"Current Local Date & Time: {now_str}",
         ]
         if memory_md:
             parts.append(f"Shared SSD Memory (MEMORY.md):\n{memory_md}")
@@ -1212,7 +1269,91 @@ class BroPiAgent:
                     self._turn_images.setdefault(tid, []).extend(res["images"])
             return res
 
+        def inspect_bro_system(target: str = "all") -> dict[str, Any]:
+            """Dynamically discover B.R.O.'s own SQLite tables/schemas/latest rows, scripts, and systemd timers/services."""
+            import subprocess
+
+            t_norm = (target or "all").strip().lower()
+            out: dict[str, Any] = {"ok": True, "target": t_norm}
+            try:
+                with self.bro_db._lock:
+                    conn = self.bro_db._conn
+                    tbl_rows = conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '%_fts%' ORDER BY name"
+                    ).fetchall()
+                    tables_info: list[dict[str, Any]] = []
+                    for tr in tbl_rows:
+                        tname = str(tr[0])
+                        if t_norm not in ("all", "db", "tables", tname.lower()) and t_norm not in tname.lower():
+                            continue
+                        cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({tname})").fetchall()]
+                        cnt = conn.execute(f"SELECT COUNT(*) FROM {tname}").fetchone()[0]
+                        latest = None
+                        if cnt > 0:
+                            last_row = conn.execute(f"SELECT * FROM {tname} ORDER BY rowid DESC LIMIT 1").fetchone()
+                            if last_row:
+                                latest = {k: str(last_row[k])[:160] for k in last_row.keys()}
+                        tables_info.append({"table": tname, "columns": cols, "rows": cnt, "latest_row": latest})
+                out["tables"] = tables_info
+            except Exception as exc:
+                out["tables_error"] = str(exc)
+
+            scripts_dir = Path("/home/tony/bro-pi/scripts")
+            if scripts_dir.is_dir():
+                out["scripts"] = sorted(
+                    p.name for p in scripts_dir.iterdir()
+                    if p.is_file() and not p.name.startswith(".") and ".bak." not in p.name
+                )
+
+            try:
+                timers_proc = subprocess.run(
+                    ["systemctl", "--user", "list-timers", "--all", "--no-pager", "--plain"],
+                    capture_output=True, text=True, timeout=8, check=False
+                )
+                out["timers"] = timers_proc.stdout.strip()
+                if t_norm not in ("all", "db", "tables"):
+                    svc_name = t_norm if t_norm.endswith(".service") else f"bro-{t_norm.replace('_', '-')}.service"
+                    j_proc = subprocess.run(
+                        ["journalctl", "--user", "-u", svc_name, "-n", "10", "--no-pager"],
+                        capture_output=True, text=True, timeout=8, check=False
+                    )
+                    if j_proc.stdout.strip():
+                        out["service_journal"] = {svc_name: j_proc.stdout.strip()[-1500:]}
+                else:
+                    svcs_proc = subprocess.run(
+                        ["systemctl", "--user", "list-units", "bro-*", "--all", "--no-pager", "--plain"],
+                        capture_output=True, text=True, timeout=8, check=False
+                    )
+                    out["services"] = svcs_proc.stdout.strip()
+            except Exception as exc:
+                out["systemd_error"] = str(exc)
+            return out
+
+        def query_bro_db(sql: str, limit: int = 20) -> dict[str, Any]:
+            """Run a read-only SELECT or PRAGMA query against bro_state.db (any table discovered via inspect_bro_system)."""
+            q = (sql or "").strip()
+            q_low = q.lower().lstrip("(")
+            if not (q_low.startswith("select ") or q_low.startswith("with ") or q_low.startswith("pragma ")):
+                return {"ok": False, "error": "Only read-only SELECT, WITH, or PRAGMA queries are allowed."}
+            for bad in (";", "insert ", "update ", "delete ", "drop ", "alter ", "attach ", "replace ", "create "):
+                if bad in q_low:
+                    return {"ok": False, "error": f"Disallowed SQL token: {bad.strip()}"}
+            max_rows = max(1, min(int(limit or 20), 50))
+            try:
+                with self.bro_db._lock:
+                    cur = self.bro_db._conn.execute(q)
+                    rows = cur.fetchmany(max_rows)
+                    return {
+                        "ok": True,
+                        "row_count": len(rows),
+                        "rows": [{k: r[k] for k in r.keys()} for r in rows],
+                    }
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
         return [
+            inspect_bro_system,
+            query_bro_db,
             list_dir,
             search_files,
             read_text_file,
@@ -1581,9 +1722,70 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
     async def _lifespan(_app: FastAPI):
         agent._loop = asyncio.get_running_loop()
         agent.scheduler.start(loop=agent._loop)
+
+        async def _agy_job_poller_loop() -> None:
+            while True:
+                try:
+                    await asyncio.sleep(15.0)
+                    running = agent.bro_db.list_running_agy_jobs()
+                    if not running:
+                        continue
+                    for job in running:
+                        jid = str(job.get("job_id") or "")
+                        if not jid:
+                            continue
+                        st = await asyncio.to_thread(agent.bridge.get_agy_job_status, jid)
+                        if not st.get("ok"):
+                            continue
+                        new_status = str(st.get("status") or "running")
+                        conv_id = str(st.get("conversation_id") or "").strip()
+                        diff_stat = str(st.get("diff_stat") or "").strip()
+                        reply = str(st.get("reply") or "").strip()
+                        log_tail = str(st.get("log_tail") or "")
+                        is_done = new_status in ("completed", "failed", "stopped")
+
+                        summary_text = ""
+                        if is_done:
+                            parts = [f"AGY ({job.get('project_name', '')}) {new_status.upper()}:"]
+                            if reply:
+                                parts.append(reply[:2500])
+                            if diff_stat:
+                                parts.append(f"Changed files:\n{diff_stat[:1000]}")
+                            summary_text = "\n\n".join(parts)
+
+                        updated = agent.bro_db.update_agy_job(
+                            jid,
+                            status=new_status,
+                            conversation_id=conv_id or None,
+                            summary=summary_text if is_done else None,
+                            diff_stat=diff_stat if is_done else None,
+                            log_tail=log_tail,
+                            completed=is_done,
+                        )
+                        if conv_id:
+                            agent.bro_db.set_agy_project_conversation(
+                                str(job.get("project_name") or ""),
+                                str(job.get("repo_path") or ""),
+                                conv_id,
+                            )
+                        if is_done and summary_text:
+                            agent.bro_db.add_message(
+                                str(job.get("session_id") or "default"),
+                                "assistant",
+                                summary_text,
+                            )
+                        if updated:
+                            await agent.ws_hub.broadcast_agy_job_update(updated)
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    logger.warning("AGY job poller tick failed: %s", exc)
+
+        agy_poller_task = asyncio.create_task(_agy_job_poller_loop(), name="agy-job-poller")
         try:
             yield
         finally:
+            agy_poller_task.cancel()
             agent.scheduler.shutdown()
             agent.state.close()
             agent.bro_db.close()
@@ -1620,7 +1822,26 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
     @app.post("/config/model")
     async def set_model_config(body: dict[str, Any], _auth: None = Depends(_verify_token)) -> dict[str, Any]:
         prov = agent.bro_db.set_llm_provider(str(body.get("llm_provider") or "gemini"))
+        nv_key = str(body.get("nvidia_api_key") or "").strip()
+        nv_mod = str(body.get("nvidia_model") or "").strip()
+        if nv_key or nv_mod:
+            agent.bro_db.set_nvidia_config(api_key=nv_key, model=nv_mod)
         agent.bro_db.add_log("pi", "INFO", "config", f"Switched active llm_provider to {prov}")
+        nv_k, nv_m = agent.bro_db.get_nvidia_config()
+        try:
+            await agent.ws_hub.send_to(
+                "pc",
+                {
+                    "type": "config_sync",
+                    "llm_provider": prov,
+                    "gemini_api_key": agent.config.gemini_api_key,
+                    "deepseek_api_key": os.getenv("DEEPSEEK_API_KEY", "").strip(),
+                    "nvidia_api_key": nv_k,
+                    "nvidia_model": nv_m,
+                },
+            )
+        except Exception:
+            pass
         return {"ok": True, "llm_provider": prov}
 
     @app.get("/health")
@@ -1738,6 +1959,18 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
                 session_id=req.session_id,
                 job_id=turn_id,
             )
+            try:
+                await agent.ws_hub.send_to(
+                    "phone",
+                    {
+                        "type": "chat_turn_completed",
+                        "turn_id": turn_id,
+                        "session_id": req.session_id,
+                        "reply": result["reply"],
+                    },
+                )
+            except Exception:
+                pass
         result["turn_id"] = turn_id
         result["target_agent"] = "pi_bro"
         return result
@@ -2158,6 +2391,20 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
                 "brain_version": agent.brain.get_manifest().get("version", ""),
             },
         )
+        if device == "pc":
+            nv_k, nv_m = agent.bro_db.get_nvidia_config()
+            await websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "config_sync",
+                        "llm_provider": agent.bro_db.get_llm_provider(),
+                        "gemini_api_key": agent.config.gemini_api_key,
+                        "deepseek_api_key": os.getenv("DEEPSEEK_API_KEY", "").strip(),
+                        "nvidia_api_key": nv_k,
+                        "nvidia_model": nv_m,
+                    }
+                )
+            )
 
         async def _heartbeat() -> None:
             while True:
@@ -2178,7 +2425,26 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
                     continue
                 if ftype == "set_model":
                     prov = agent.bro_db.set_llm_provider(str(frame.get("llm_provider") or "gemini"))
+                    nv_key = str(frame.get("nvidia_api_key") or "").strip()
+                    nv_mod = str(frame.get("nvidia_model") or "").strip()
+                    if nv_key or nv_mod:
+                        agent.bro_db.set_nvidia_config(api_key=nv_key, model=nv_mod)
                     agent.bro_db.add_log("pi", "INFO", "config", f"WS switched llm_provider to {prov}")
+                    nv_k, nv_m = agent.bro_db.get_nvidia_config()
+                    try:
+                        await agent.ws_hub.send_to(
+                            "pc",
+                            {
+                                "type": "config_sync",
+                                "llm_provider": prov,
+                                "gemini_api_key": agent.config.gemini_api_key,
+                                "deepseek_api_key": os.getenv("DEEPSEEK_API_KEY", "").strip(),
+                                "nvidia_api_key": nv_k,
+                                "nvidia_model": nv_m,
+                            },
+                        )
+                    except Exception:
+                        pass
                     continue
                 if ftype == "phone_step_ack":
                     agent.orchestrator_v2.resolve_phone_step_ack(frame)
@@ -2240,10 +2506,95 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
     async def wake_pc(_auth: None = Depends(_verify_token)) -> dict[str, Any]:
         return send_wol_magic_packet(agent.config.pc_mac_address)
 
+    @app.get("/agy/projects")
+    async def agy_projects(_auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        return await asyncio.to_thread(agent.bridge.list_agy_projects)
+
+    @app.get("/agy/jobs")
+    async def agy_jobs(limit: int = 20, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        return {"ok": True, "jobs": agent.bro_db.list_agy_jobs(limit=limit)}
+
+    @app.post("/agy/start")
+    async def agy_start(request: Request, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        body = await request.json()
+        project_name = str(body.get("project_name") or "").strip()
+        repo_path = str(body.get("repo_path") or "").strip()
+        prompt = str(body.get("prompt") or "").strip()
+        session_id = str(body.get("session_id") or "default").strip() or "default"
+        if not repo_path or not prompt:
+            raise HTTPException(status_code=400, detail="repo_path and prompt are required")
+        if not project_name:
+            project_name = Path(repo_path).name
+
+        conv_id = agent.bro_db.get_agy_project_conversation(project_name)
+        recent = agent.bro_db.get_session_messages(session_id, limit=4)
+        if recent and not conv_id:
+            ctx_lines = [
+                f"{m.get('role', 'user')}: {str(m.get('content', ''))[:300]}"
+                for m in recent
+                if str(m.get("content", "")).strip()
+            ]
+            final_prompt = (
+                "Recent B.R.O. chat context:\n" + "\n".join(ctx_lines) + f"\n\nTask:\n{prompt}"
+                if ctx_lines
+                else prompt
+            )
+        else:
+            final_prompt = prompt
+
+        res = await asyncio.to_thread(agent.bridge.start_agy_job, repo_path, final_prompt, conv_id)
+        if not res.get("ok"):
+            return res
+        job_id = str(res["job_id"])
+        job = agent.bro_db.create_agy_job(
+            job_id=job_id,
+            project_name=project_name,
+            repo_path=repo_path,
+            prompt=prompt,
+            session_id=session_id,
+            conversation_id=conv_id,
+        )
+        agent.bro_db.add_message(session_id, "user", f"[AGY:{project_name}] {prompt}")
+        await agent.ws_hub.broadcast_agy_job_update(job)
+        return {"ok": True, "job": job}
+
+    @app.post("/agy/stop/{job_id}")
+    async def agy_stop(job_id: str, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        res = await asyncio.to_thread(agent.bridge.stop_agy_job, job_id)
+        updated = agent.bro_db.update_agy_job(job_id, status="stopped", completed=True)
+        if updated:
+            await agent.ws_hub.broadcast_agy_job_update(updated)
+        return res
+
     @app.post("/sync/turns")
     async def sync_turns(req: SyncTurnsRequest, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
         merged = agent.state.upsert_turns(req.turns)
-        return {"ok": True, "turns_merged": merged}
+        bro_merged = 0
+        for t in req.turns:
+            tid = str(t.get("turn_id") or "").strip()
+            sid = str(t.get("session_id") or "default").strip() or "default"
+            role = str(t.get("role") or "user").strip() or "user"
+            content = str(t.get("content") or "").strip()
+            if not content:
+                continue
+            if tid:
+                with agent.bro_db._lock:
+                    exists = agent.bro_db._conn.execute(
+                        "SELECT 1 FROM messages WHERE turn_id = ? LIMIT 1",
+                        (tid,),
+                    ).fetchone()
+                if exists:
+                    continue
+            agent.bro_db.add_message(
+                session_id=sid,
+                role=role,
+                content=content,
+                turn_id=tid or None,
+                source_agent=str(t.get("source_agent") or "phone_s24"),
+                target_agent=str(t.get("target_agent") or "pi_bro"),
+            )
+            bro_merged += 1
+        return {"ok": True, "turns_merged": merged, "bro_messages_merged": bro_merged}
 
     @app.get("/context/recent")
     async def context_recent(
@@ -2279,7 +2630,13 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
         return {"ok": True, "memories_merged": len(req.memories), "usage_merged": len(req.usage)}
 
     @app.websocket("/live/ws")
-    async def live_ws(websocket: WebSocket, token: str = "", session_id: str = "default") -> None:
+    async def live_ws(
+        websocket: WebSocket,
+        token: str = "",
+        session_id: str = "default",
+        mode: str = "",
+        sensitivity: str = "HIGH",
+    ) -> None:
         expected = agent.config.pc_agent_token
         auth_hdr = websocket.headers.get("authorization", "")
         provided = token.strip() or (
@@ -2298,21 +2655,52 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
             switch_requested.set()
             return {"ok": True, "mode": "default", "reason": reason}
 
+        is_bro_live = mode.strip().lower() == "bro_live"
+        vocab_hint = (
+            "\n[B.R.O. Live Vocabulary Hint]\n"
+            "Expect terms: tonypi, jarvis-pc, B.R.O., and natural Tamil/English (Tanglish) code-switching."
+            if is_bro_live
+            else ""
+        )
+        realtime_cfg = None
+        if is_bro_live:
+            sens = (
+                types.StartSensitivity.START_SENSITIVITY_LOW
+                if sensitivity.strip().upper() == "LOW"
+                else types.StartSensitivity.START_SENSITIVITY_HIGH
+            )
+            realtime_cfg = types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=sens,
+                    prefix_padding_ms=150,
+                    silence_duration_ms=500,
+                )
+            )
+
         tools_list = [*agent._get_tools(), switch_to_default_mode]
         tool_map = {fn.__name__: fn for fn in tools_list}
         live_cfg = types.LiveConnectConfig(
             response_modalities=[types.Modality.AUDIO],
             system_instruction=(
                 agent._build_system_instruction()
+                + vocab_hint
+                + "\n\n[Runtime Self-Discovery & Honest Errors]\n"
+                "You can inspect your own live SQLite tables, schemas, latest rows, scripts, and systemd services/timers anytime via `inspect_bro_system(target)` and query any table with `query_bro_db(sql)`. "
+                "Do not guess or claim a capability is missing before checking `inspect_bro_system`. "
+                "If a tool fails or a service has stale/no data, state the exact reason and last recorded timestamp from the tool output—never give a vague 'technical difficulty' apology."
                 + "\n\n[Gemini Live Mode Active]\n"
-                "If the user says 'go to default mode' or 'switch to default mode', "
+                "If the user says 'go to default mode', 'switch to default mode', 'bye', 'bye bye', 'goodbye', or 'see you later', "
                 "immediately call switch_to_default_mode()."
             ),
             tools=tools_list,
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
+            realtime_input_config=realtime_cfg,
         )
-        default_mode_re = re.compile(r"\b(go to|switch to|back to)\s+default\s+mode\b", re.IGNORECASE)
+        default_mode_re = re.compile(
+            r"\b(go to|switch to|back to)\s+default\s+mode\b|\b(bye(\s+bye)?|goodbye|see\s+you\s+later)\b",
+            re.IGNORECASE,
+        )
 
         try:
             live_client = genai.Client(
@@ -2404,6 +2792,15 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
                                             res = await asyncio.to_thread(fn, **fn_args)
                                         except Exception as exc:
                                             res = {"ok": False, "error": str(exc)}
+                                    ok_flag = bool(res.get("ok", True)) if isinstance(res, dict) else True
+                                    agent.bro_db.add_log(
+                                        device="pi",
+                                        session_id=session_id,
+                                        level="INFO" if ok_flag else "ERROR",
+                                        component="live_tool",
+                                        message=f"{fn_name}({json.dumps(fn_args, default=str)[:120]}) -> ok={ok_flag}",
+                                        details={"error": res.get("error", "")} if isinstance(res, dict) and not ok_flag else {},
+                                    )
                                     fn_responses.append(
                                         types.FunctionResponse(
                                             id=fc.id,

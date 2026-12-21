@@ -59,6 +59,11 @@ android {
         compose = true
         buildConfig = true
     }
+    packaging {
+        jniLibs {
+            pickFirsts += listOf("**/libonnxruntime.so")
+        }
+    }
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
@@ -106,4 +111,5 @@ dependencies {
     implementation("com.google.mediapipe:tasks-genai:0.10.27")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.18.0")
     implementation(libs.litertlm.android)
+    implementation(files("libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"))
 }

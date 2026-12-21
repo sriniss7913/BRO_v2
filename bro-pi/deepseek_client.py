@@ -216,3 +216,25 @@ class DeepSeekClient:
                     "content": json.dumps(result, default=str, ensure_ascii=False),
                 })
         return ""
+
+
+class NvidiaNimClient(DeepSeekClient):
+    """OpenAI-compatible client wrapper targeting NVIDIA NIM (`integrate.api.nvidia.com/v1`)."""
+
+    BASE_URL = "https://integrate.api.nvidia.com/v1"
+
+    def __init__(self, api_key: str | None = None, model_id: str | None = None) -> None:
+        super().__init__(api_key=api_key or os.getenv("NVIDIA_API_KEY", ""))
+        self.MODEL_ID = (model_id or os.getenv("NVIDIA_MODEL", "meta/llama-3.3-70b-instruct")).strip() or "meta/llama-3.3-70b-instruct"
+
+    def is_configured(self) -> bool:
+        self._api_key = (self._api_key or os.getenv("NVIDIA_API_KEY", "")).strip()
+        return bool(self._api_key)
+
+    def _get_client(self) -> Any:
+        if not self.is_configured():
+            raise DeepSeekConfigError("NVIDIA_API_KEY is not configured. Set it in B.R.O. Android Settings -> NVIDIA NIM API Key.")
+        if self._client is None:
+            from openai import OpenAI
+            self._client = OpenAI(api_key=self._api_key, base_url=self.BASE_URL, timeout=90.0)
+        return self._client

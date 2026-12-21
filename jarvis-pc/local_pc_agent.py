@@ -94,6 +94,7 @@ class LocalPCAgent:
             self.config.pc_worker_token,
             explicit_ws_url=self.config.pi_ws_url,
             on_command=self.handle_ws_command,
+            on_config_sync=self.apply_config_sync,
         )
         self.idle_guard = IdleAutoSleepGuard(
             base_dir=self.config.base_dir,
@@ -731,7 +732,7 @@ class LocalPCAgent:
             user_text and ("[PC_CACHED_BRAIN_CONTEXT]" in user_text or "[CACHED_BRAIN_CONTEXT" in user_text)
         )
         max_calls = 6
-        if self.active_llm_provider == "deepseek" and not audio_wav_bytes:
+        if self.active_llm_provider in ("deepseek", "nvidia") and not audio_wav_bytes:
             from deepseek_pc import DeepSeekPCConfigError
             try:
                 imgs_b64: list[str] = []
@@ -1825,21 +1826,50 @@ class LocalPCAgent:
             switch_requested.set()
             return {"ok": True, "mode": "default", "reason": reason}
 
+        qparams = getattr(websocket, "query_params", {}) or {}
+        is_bro_live = str(qparams.get("mode", "")).strip().lower() == "bro_live"
+        sensitivity = str(qparams.get("sensitivity", "HIGH")).strip().upper()
+        vocab_hint = (
+            "\n[B.R.O. Live Vocabulary Hint]\n"
+            "Expect terms: tonypi, jarvis-pc, B.R.O., and natural Tamil/English (Tanglish) code-switching."
+            if is_bro_live
+            else ""
+        )
+        realtime_cfg = None
+        if is_bro_live:
+            sens = (
+                types.StartSensitivity.START_SENSITIVITY_LOW
+                if sensitivity == "LOW"
+                else types.StartSensitivity.START_SENSITIVITY_HIGH
+            )
+            realtime_cfg = types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    start_of_speech_sensitivity=sens,
+                    prefix_padding_ms=150,
+                    silence_duration_ms=500,
+                )
+            )
+
         live_tools = [*self._get_tool_callables(include_live_tools=True), switch_to_default_mode]
         tool_map = {fn.__name__: fn for fn in live_tools}
         live_cfg = types.LiveConnectConfig(
             response_modalities=[types.Modality.AUDIO],
             system_instruction=(
                 self._build_system_instruction()
+                + vocab_hint
                 + "\n\n[Gemini Live Mode Active]\n"
-                "If the user says 'go to default mode' or 'switch to default mode', "
+                "If the user says 'go to default mode', 'switch to default mode', 'bye', 'bye bye', 'goodbye', or 'see you later', "
                 "immediately call switch_to_default_mode()."
             ),
             tools=live_tools,
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
+            realtime_input_config=realtime_cfg,
         )
-        default_mode_re = re.compile(r"\b(go to|switch to|back to)\s+default\s+mode\b", re.IGNORECASE)
+        default_mode_re = re.compile(
+            r"\b(go to|switch to|back to)\s+default\s+mode\b|\b(bye(\s+bye)?|goodbye|see\s+you\s+later)\b",
+            re.IGNORECASE,
+        )
         self.hud.set_status("Listening")
         try:
             live_client = genai.Client(
@@ -2039,6 +2069,39 @@ class LocalPCAgent:
         finally:
             self.idle_guard.end_job()
 
+    def apply_config_sync(self, frame: dict[str, Any]) -> None:
+        """Apply active LLM provider and API keys pushed by tonypi over /ws/pc."""
+        prov = str(frame.get("llm_provider") or "").strip().lower()
+        if prov in ("gemini", "deepseek", "nvidia"):
+            self.active_llm_provider = prov
+        g_key = str(frame.get("gemini_api_key") or "").strip()
+        if g_key and g_key != self.config.gemini_api_key:
+            os.environ["GEMINI_API_KEY"] = g_key
+            self.config.gemini_api_key = g_key
+            self.client = genai.Client(api_key=g_key, http_options={"api_version": "v1alpha"})
+        d_key = str(frame.get("deepseek_api_key") or "").strip()
+        if d_key:
+            os.environ["DEEPSEEK_API_KEY"] = d_key
+        nv_key = str(frame.get("nvidia_api_key") or "").strip()
+        nv_mod = str(frame.get("nvidia_model") or "").strip()
+        if nv_key:
+            os.environ["NVIDIA_API_KEY"] = nv_key
+        if nv_mod:
+            os.environ["NVIDIA_MODEL"] = nv_mod
+
+        if self.active_llm_provider == "nvidia" and nv_key:
+            self.deepseek_pc.BASE_URL = "https://integrate.api.nvidia.com/v1"
+            self.deepseek_pc.MODEL_ID = nv_mod or "moonshotai/kimi-k3.1-pro"
+            self.deepseek_pc._api_key = nv_key
+            self.deepseek_pc._client = None
+        else:
+            self.deepseek_pc.BASE_URL = "https://inference.verda.com/v1"
+            self.deepseek_pc.MODEL_ID = "deepseek-4-1-flash-1214"
+            if d_key:
+                self.deepseek_pc._api_key = d_key
+                self.deepseek_pc._client = None
+        logger.info("Applied config_sync from tonypi: provider=%s", self.active_llm_provider)
+
     def _start_mcp_background_server(self) -> tuple[Any | None, asyncio.Task[None] | None]:
         """Start the FastMCP + /run-task + /chat HTTP server in the background for Raspberry Pi & Phone bridge."""
         try:
@@ -2075,6 +2138,7 @@ class LocalPCAgent:
                 port=self.config.mcp_port,
                 log_level="warning",
                 access_log=False,
+                log_config=None,
             )
             server = uvicorn.Server(uv_cfg)
             server.install_signal_handlers = lambda: None  # type: ignore[method-assign]

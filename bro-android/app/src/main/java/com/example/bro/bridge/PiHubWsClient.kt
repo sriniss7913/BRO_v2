@@ -90,6 +90,12 @@ class PiHubWsClient(
     private val _planEvent = MutableStateFlow<JSONObject?>(null)
     val planEvent: StateFlow<JSONObject?> = _planEvent.asStateFlow()
 
+    private val _chatCompletedEvent = MutableStateFlow<JSONObject?>(null)
+    val chatCompletedEvent: StateFlow<JSONObject?> = _chatCompletedEvent.asStateFlow()
+
+    private val _agyJobEvent = MutableStateFlow<JSONObject?>(null)
+    val agyJobEvent: StateFlow<JSONObject?> = _agyJobEvent.asStateFlow()
+
     fun connect() {
         manualDisconnect = false
         val token = config.pcAgentToken
@@ -126,6 +132,8 @@ class PiHubWsClient(
                         "ping" -> webSocket.send("""{"type":"pong"}""")
                         "brain_updated", "sync_bundle_updated" -> _brainUpdatedTick.value += 1
                         "plan_reminder", "plan_conflict" -> _planEvent.value = obj
+                        "chat_turn_completed" -> _chatCompletedEvent.value = obj
+                        "agy_job_update" -> _agyJobEvent.value = obj
                         "phone_action" -> {
                             val ctx = appContext
                             val action = obj.optString("action", "").trim()
@@ -320,16 +328,23 @@ class PiHubWsClient(
         val payload = JSONObject().apply {
             put("type", "set_model")
             put("llm_provider", norm)
+            if (config.nvidiaApiKey.isNotBlank()) put("nvidia_api_key", config.nvidiaApiKey)
+            if (config.nvidiaModel.isNotBlank()) put("nvidia_model", config.nvidiaModel)
         }
         ws?.send(payload.toString())
         wsScope.launch {
             val piHttp = config.piUrl.trimEnd('/')
             val tok = config.pcAgentToken
             if (piHttp.isNotBlank() && tok.isNotBlank()) {
+                val body = JSONObject().apply {
+                    put("llm_provider", norm)
+                    if (config.nvidiaApiKey.isNotBlank()) put("nvidia_api_key", config.nvidiaApiKey)
+                    if (config.nvidiaModel.isNotBlank()) put("nvidia_model", config.nvidiaModel)
+                }
                 val req = Request.Builder()
                     .url("$piHttp/config/model")
                     .header("Authorization", "Bearer $tok")
-                    .post(JSONObject().put("llm_provider", norm).toString().toRequestBody(jsonMedia))
+                    .post(body.toString().toRequestBody(jsonMedia))
                     .build()
                 runCatching { client.newCall(req).execute().close() }
             }
@@ -407,6 +422,10 @@ class PiHubWsClient(
 
     fun clearSteps() {
         _liveSteps.value = emptyList()
+    }
+
+    fun clearPlanEvent() {
+        _planEvent.value = null
     }
 
     fun sendApproval(jobId: String, approved: Boolean) {
@@ -545,5 +564,80 @@ class PiHubWsClient(
                 JSONObject(resp.body?.string().orEmpty())
             }
         }.getOrNull()
+    }
+
+    suspend fun fetchAgyProjects(): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+        val token = config.pcAgentToken
+        val baseUrl = config.piUrl.trimEnd('/')
+        if (token.isBlank() || baseUrl.isBlank()) return@withContext emptyList()
+        val req = Request.Builder()
+            .url("$baseUrl/agy/projects")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use emptyList()
+                val obj = JSONObject(resp.body?.string().orEmpty())
+                val arr = obj.optJSONArray("projects") ?: return@use emptyList()
+                val out = mutableListOf<Pair<String, String>>()
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val name = item.optString("name", "").trim()
+                    val path = item.optString("path", "").trim()
+                    if (name.isNotEmpty() && path.isNotEmpty()) out.add(name to path)
+                }
+                out
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun startAgyJob(
+        projectName: String,
+        repoPath: String,
+        prompt: String,
+        sessionId: String = "default"
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val token = config.pcAgentToken
+        val baseUrl = config.piUrl.trimEnd('/')
+        if (token.isBlank() || baseUrl.isBlank()) {
+            return@withContext JSONObject().put("ok", false).put("error", "Pi URL/token not configured")
+        }
+        val bodyJson = JSONObject()
+            .put("project_name", projectName)
+            .put("repo_path", repoPath)
+            .put("prompt", prompt)
+            .put("session_id", sessionId)
+        val req = Request.Builder()
+            .url("$baseUrl/agy/start")
+            .header("Authorization", "Bearer $token")
+            .post(bodyJson.toString().toRequestBody(jsonMedia))
+            .build()
+        runCatching {
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (raw.isNotBlank()) JSONObject(raw)
+                else JSONObject().put("ok", resp.isSuccessful)
+            }
+        }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Request failed") }
+    }
+
+    suspend fun stopAgyJob(jobId: String): JSONObject = withContext(Dispatchers.IO) {
+        val token = config.pcAgentToken
+        val baseUrl = config.piUrl.trimEnd('/')
+        if (token.isBlank() || baseUrl.isBlank()) {
+            return@withContext JSONObject().put("ok", false).put("error", "Pi URL/token not configured")
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/agy/stop/${android.net.Uri.encode(jobId)}")
+            .header("Authorization", "Bearer $token")
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        runCatching {
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (raw.isNotBlank()) JSONObject(raw) else JSONObject().put("ok", resp.isSuccessful)
+            }
+        }.getOrElse { JSONObject().put("ok", false).put("error", it.message ?: "Request failed") }
     }
 }

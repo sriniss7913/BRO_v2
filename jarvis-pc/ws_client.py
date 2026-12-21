@@ -142,6 +142,7 @@ class PiWebSocketClient:
         token: str,
         explicit_ws_url: str = "",
         on_command: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        on_config_sync: Callable[[dict[str, Any]], None] | None = None,
         brain_dir: Any = None,
     ) -> None:
         from pathlib import Path
@@ -150,6 +151,7 @@ class PiWebSocketClient:
         self.ws_url = _derive_ws_url(pi_agent_url, explicit_ws_url)
         self.token = token
         self.on_command = on_command
+        self.on_config_sync = on_config_sync
         self.brain_dir = Path(brain_dir) if brain_dir is not None else (Path(__file__).resolve().parent / "brain")
         self.connected = False
         self._ws: Any = None
@@ -284,6 +286,12 @@ class PiWebSocketClient:
                             continue
                         if ftype == "sync_bundle_updated":
                             asyncio.create_task(self.sync_brain_bundle())
+                            continue
+                        if ftype == "config_sync" and self.on_config_sync is not None:
+                            try:
+                                self.on_config_sync(frame)
+                            except Exception as exc:
+                                logger.warning("config_sync handler failed: %s", exc)
                             continue
                         if ftype in ("command", "chat") and self.on_command is not None:
                             asyncio.create_task(self._handle_cmd(frame))
