@@ -190,12 +190,21 @@ def sync_tasks_push(conn: sqlite3.Connection) -> dict[str, int]:
             "notes": f"Synced from B.R.O. ({source}) | plan_id={pid}",
         }
         if ev_time and len(str(ev_time)) >= 10:
-            due_iso = str(ev_time)[:10] + "T00:00:00.000Z"
-            args["due"] = due_iso
+            due_day = str(ev_time)[:10]
+            if len(due_day) == 10 and due_day[4] == "-" and due_day[7] == "-":
+                args["due"] = due_day
         res = _extract_json_text(mcp_host.call_tool("google", "create_task", args))
         gtask_id = ""
         if isinstance(res, dict):
-            gtask_id = str(res.get("id") or res.get("taskId") or (res.get("task") or {}).get("id") or "")
+            created = res.get("created") if isinstance(res.get("created"), dict) else {}
+            gtask_id = str(
+                created.get("taskId")
+                or created.get("id")
+                or res.get("taskId")
+                or res.get("id")
+                or (res.get("task") or {}).get("id")
+                or ""
+            )
         if gtask_id:
             try:
                 det = json.loads(djson or "{}")
