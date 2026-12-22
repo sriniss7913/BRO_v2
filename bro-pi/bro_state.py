@@ -289,6 +289,11 @@ class BroStateDB:
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_batch_items_batch_seq ON batch_items(batch_id, seq);
+                CREATE TABLE IF NOT EXISTS pending_phone_alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             for col_sql in (
@@ -2026,6 +2031,34 @@ class BroStateDB:
                 (max(1, min(int(limit), 30)),),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def enqueue_phone_alert(self, payload: dict[str, Any]) -> None:
+        """Store a phone alert for delivery when /ws/phone reconnects."""
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO pending_phone_alerts (payload_json, created_at) VALUES (?, ?)",
+                (json.dumps(payload, ensure_ascii=False), now),
+            )
+            self._conn.commit()
+
+    def pop_pending_phone_alerts(self) -> list[dict[str, Any]]:
+        """Atomically fetch and clear queued phone alerts."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, payload_json FROM pending_phone_alerts ORDER BY id ASC"
+            ).fetchall()
+            if not rows:
+                return []
+            self._conn.execute("DELETE FROM pending_phone_alerts")
+            self._conn.commit()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                out.append(json.loads(r["payload_json"]))
+            except Exception:
+                continue
+        return out
 
 
 class MemoryManager:

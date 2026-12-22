@@ -2444,6 +2444,13 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
                 "brain_version": agent.brain.get_manifest().get("version", ""),
             },
         )
+        if device == "phone":
+            for pending in agent.bro_db.pop_pending_phone_alerts():
+                try:
+                    await websocket.send_text(json.dumps(pending, ensure_ascii=False))
+                except Exception:
+                    agent.bro_db.enqueue_phone_alert(pending)
+                    break
         if device == "pc":
             nv_k, nv_m = agent.bro_db.get_nvidia_config()
             await websocket.send_text(
@@ -2712,17 +2719,17 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
             f"Batch {'done' if ok else 'finished with errors'}: {title[:60]}",
             summary[:160],
         )
-        await agent.ws_hub.send_to(
-            "phone",
-            {
-                "type": "watch_job_alert",
-                "job_id": batch_id,
-                "session_id": sid,
-                "title": f"Batch Job {'Completed' if ok else 'Needs Attention'}",
-                "message": summary[:300],
-                "speak": True,
-            },
-        )
+        alert_payload = {
+            "type": "watch_job_alert",
+            "job_id": batch_id,
+            "session_id": sid,
+            "title": f"Batch Job {'Completed' if ok else 'Needs Attention'}",
+            "message": summary[:300],
+            "speak": True,
+        }
+        sent_alert = await agent.ws_hub.send_to("phone", alert_payload)
+        if sent_alert == 0:
+            agent.bro_db.enqueue_phone_alert(alert_payload)
         await agent.ws_hub.send_to(
             "phone",
             {
@@ -2733,7 +2740,7 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
                 "reply": summary,
             },
         )
-        return {"ok": True, "batch_id": batch_id}
+        return {"ok": True, "batch_id": batch_id, "delivered": sent_alert > 0}
 
     @app.websocket("/live/ws")
     async def live_ws(
