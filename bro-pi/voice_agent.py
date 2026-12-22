@@ -168,6 +168,8 @@ class BroPiVoiceAgent:
         )
         self.audio_out = PipeWireAudioQueue(self.config.bt_sink)
         self._oww_model: object | None = None
+        self._voiceprint_threshold = 0.75
+        self._voiceprint_enabled = True
 
     @staticmethod
     def _init_wake_word_model() -> object | None:
@@ -482,6 +484,24 @@ class BroPiVoiceAgent:
             output_audio_transcription=types.AudioTranscriptionConfig(),
         )
 
+    def _voiceprint_score(self, pcm_s16: bytes) -> float | None:
+        """Offline speaker verification: returns cosine score vs enrolled Srini voiceprint, or None if unavailable."""
+        try:
+            import numpy as np
+            import voiceprint as vp
+
+            ref = vp.load_embedding()
+            if ref is None:
+                return None
+            wav = np.frombuffer(pcm_s16, dtype=np.int16).astype(np.float32) / 32768.0
+            if wav.size < 16000:
+                return None
+            emb = vp.embed_wav(wav)
+            return float(vp.cosine(ref, emb))
+        except Exception as exc:
+            logger.warning("[Voiceprint] verify failed: %s", exc)
+            return None
+
     async def _wait_for_speech_or_notification(self) -> bytes | None:
         """
         Feed 80ms 16kHz mono PCM frames into openWakeWord ('hey_jarvis', onnx).
@@ -534,7 +554,26 @@ class BroPiVoiceAgent:
                         logger.info("Wake word 'hey_jarvis' triggered (preds=%s, rms=%.1f)", preds, rms)
                         if hasattr(oww, "reset"):
                             oww.reset()
-                        return samples_i16.tobytes()
+                        # --- Offline speaker verification (voiceprint) ---
+                        verify_bytes = 3 * 16000 * 2  # 3s of 16k mono s16le
+                        chunks = [samples_i16.tobytes()]
+                        got = 0
+                        while got < verify_bytes:
+                            try:
+                                more = await proc.stdout.readexactly(min(chunk_bytes, verify_bytes - got))
+                            except asyncio.IncompleteReadError:
+                                break
+                            chunks.append(more)
+                            got += len(more)
+                        pcm_all = b"".join(chunks)
+                        if self._voiceprint_enabled:
+                            score = self._voiceprint_score(pcm_all)
+                            if score is not None and score < self._voiceprint_threshold:
+                                logger.info("[Voiceprint] Rejected speaker (score=%.3f < %.2f)", score, self._voiceprint_threshold)
+                                continue
+                            if score is not None:
+                                logger.info("[Voiceprint] Speaker verified (score=%.3f)", score)
+                        return pcm_all
                     if max_score >= 0.10 and (time.monotonic() - last_near_miss_log) >= 1.5:
                         last_near_miss_log = time.monotonic()
                         logger.info("[Wake] Near-miss score=%.2f (threshold=%.2f, rms=%.1f)", max_score, threshold, rms)

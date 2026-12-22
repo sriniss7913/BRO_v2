@@ -17,7 +17,7 @@ import httpx
 from google.genai import types
 from deepseek_client import DeepSeekClient, DeepSeekConfigError, NvidiaNimClient, build_user_multimodal_content
 from document_reader import extract_file_for_llm
-from adb_ui_agent import ensure_adb_connected, run_adb_xml_loop, run_adb_vision_loop
+from adb_ui_agent import ensure_adb_connected, get_adb_target, run_adb_xml_loop, run_adb_vision_loop
 
 import sys as _sys
 _sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
@@ -96,10 +96,18 @@ class DeviceRegistry:
         }
         runtime_config = {
             "active_llm_provider": prov,
-            "active_model_id": "deepseek-4-1-flash-1214" if prov == "deepseek" else gemini_model,
-            "active_endpoint": "https://inference.verda.com/v1" if prov == "deepseek" else "https://generativelanguage.googleapis.com",
+            "active_model_id": (
+                "deepseek-4-1-flash-1214" if prov == "deepseek"
+                else (self.bro_db.get_nvidia_config()[1] if prov in ("nvidia", "nimotron") and self.bro_db else "meta/llama-3.3-70b-instruct")
+                if prov in ("nvidia", "nimotron") else gemini_model
+            ),
+            "active_endpoint": (
+                "https://inference.verda.com/v1" if prov == "deepseek"
+                else "https://integrate.api.nvidia.com/v1" if prov in ("nvidia", "nimotron")
+                else "https://generativelanguage.googleapis.com"
+            ),
             "supports_vision": True,
-            "pi_max_tool_steps": 12,
+            "pi_max_tool_steps": 25,
             "pc_max_tool_steps": pc_max_steps,
             "known_paths": merged_paths,
         }
@@ -215,8 +223,14 @@ class PlanFirstOrchestrator:
             "data": detail,
         }
 
-    async def _pc_http(self, method: str, path: str, json_body: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
-        pc_url = (self.agent.config.pc_agent_url or "").rstrip("/")
+    async def _pc_http(self, method: str, path: str, json_body: dict[str, Any] | None = None, timeout: float = 30.0, device: str | None = None) -> dict[str, Any]:
+        pc_url = ""
+        try:
+            pc_url = await asyncio.to_thread(self.agent.bridge.resolve_pc_url, device)
+        except Exception:
+            pc_url = ""
+        if not pc_url:
+            pc_url = (self.agent.config.pc_agent_url or "").rstrip("/")
         tok = (self.agent.config.pc_agent_token or "").strip()
         if not pc_url or not tok:
             return self._err("DEVICE_OFFLINE", "PC URL or Bearer token missing.", retryable=False, hint="Configure PC_AGENT_URL and PC_AGENT_TOKEN.")
@@ -242,6 +256,14 @@ class PlanFirstOrchestrator:
             return self._err("DEVICE_OFFLINE", f"PC unreachable at {pc_url}: {exc}", retryable=True, hint="Check PC power/Tailscale.", error_code="pc_unreachable")
         except Exception as exc:
             return self._err("TOOL_EXECUTION_ERROR", str(exc), retryable=False, error_code="pc_error")
+
+    def _llm_for_provider(self, provider: str) -> DeepSeekClient:
+        """Return the OpenAI-compatible client for the active provider (deepseek | nvidia/nimotron)."""
+        prov = (provider or "gemini").strip().lower()
+        if prov in ("nvidia", "nimotron"):
+            nv_key, nv_mod = self.agent.bro_db.get_nvidia_config()
+            return NvidiaNimClient(api_key=nv_key, model_id=nv_mod)
+        return self.deepseek
 
     async def _plan_turn(self, message: str, session_id: str) -> dict[str, Any]:
         """Phase 1A: Zero-tool-call structured JSON planner."""
@@ -291,7 +313,7 @@ Routing Rules:
    - One-off turn cancellations or corrections ("don't take a screenshot", "stop", "skip that", "don't do that right now") MUST set "is_persistent_rule": false, "rule_action": "none", and ONLY apply to this turn.
    - Deleting/removing a saved rule ("delete that rule", "remove the saved rule"): set "is_persistent_rule": true, "rule_action": "delete", "rule_text": "<keyword or rule>", "steps": [].
 2. Assign each step strictly to the right device:
-   - "pi_bro": reminders ("create_reminder"), watch jobs ("schedule_watch_job"), agenda ("get_agenda"), finance ("get_spend_summary"), passive WhatsApp journal ("query_whatsapp_notifications"), cached user-doc file index ("search_file_index"), direct Pi shell/code inspection ("run_pi_command"), PDF OCR ("pdf_ocr"), document reading ("read_document"), image/screenshot vision analysis ("analyze_image"), phone file listing via ADB ("list_phone_files"), UPS wake ("ups_servo_control"), web search ("web_search"), push file to phone ("push_file_to_phone"), or pure conversational Q&A / runtime_config ("answer_directly").
+   - "pi_bro": reminders ("create_reminder"), watch jobs ("schedule_watch_job"), agenda ("get_agenda"), finance ("get_spend_summary"), health ("get_health_summary"), passive WhatsApp journal ("query_whatsapp_notifications"), cached user-doc file index ("search_file_index"), direct Pi shell/code inspection ("run_pi_command"), PDF OCR ("pdf_ocr"), document reading ("read_document"), image/screenshot vision analysis ("analyze_image"), phone file listing via ADB ("list_phone_files"), UPS wake ("ups_servo_control"), web search ("web_search"), push file to phone ("push_file_to_phone"), or pure conversational Q&A / runtime_config ("answer_directly").
    - "phone_s24": ONLY live UI actions: WhatsApp UI read/reply ("whatsapp_ui_read_reply"), notifications ("read_notifications"), opening/controlling phone apps end-to-end ("accessibility_app_control"). For read-only app lookups (e.g. searching RedBus routes/timings, checking settings), instruct phone_s24 to complete the ENTIRE search and read results in one step—NEVER pause to ask permission on read-only navigation/typing/searching; only pause for irreversible/financial actions (payment, checkout, deleting data, sending money). NEVER use phone_s24 for listing/reading phone files!
    - "pc_worker": launching Windows desktop apps ("launch_desktop_apps"), taking PC screenshots ("pc_screenshots"), Windows file ops ("pc_file_ops" with action "list_dir" or "read_preview"), reading PC documents ("read_document"), PC shutdown ("shutdown_pc").
 3. Vision on Pi (DeepSeek `supports_vision: true`): For ANY screenshot or image analysis request (including "take a PC screenshot and describe what's on screen"), Step 1 (if new screenshot needed) = `pc_worker` `pc_screenshots`, Step 2 = `pi_bro` `analyze_image` (`depends_on: [1]`, or directly Step 1 `pi_bro` `analyze_image` using `recent_artifacts`). NEVER delegate image analysis to `pc_worker`.
@@ -319,9 +341,9 @@ Required JSON Schema:
 }}"""
 
         provider = (self._active_provider or "gemini").strip().lower()
-        if provider == "deepseek":
+        if provider in ("deepseek", "nvidia", "nimotron"):
             raw = await asyncio.to_thread(
-                self.deepseek.chat_text,
+                self._llm_for_provider(provider).chat_text,
                 [{"role": "user", "content": planner_prompt}],
                 thinking=True,
                 reasoning_effort="low",
@@ -413,9 +435,9 @@ Required JSON Schema:
 }}"""
         provider = (self._active_provider or "gemini").strip().lower()
         try:
-            if provider == "deepseek":
+            if provider in ("deepseek", "nvidia", "nimotron"):
                 raw = await asyncio.to_thread(
-                    self.deepseek.chat_text,
+                    self._llm_for_provider(provider).chat_text,
                     [{"role": "user", "content": replan_prompt}],
                     thinking=True,
                     reasoning_effort="low",
@@ -520,7 +542,12 @@ Required JSON Schema:
     async def _dispatch_pc_step(self, step: dict[str, Any], session_id: str, turn_id: str) -> dict[str, Any]:
         action = str(step.get("action") or "").strip().lower()
         params = step.get("params") or {}
-        health_res = await self._pc_http("GET", "/health", timeout=5.0)
+        dev_hint = str(params.get("device") or params.get("target_device") or "").strip().lower() or None
+
+        async def _pc(method: str, path: str, json_body: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
+            return await self._pc_http(method, path, json_body, timeout=timeout, device=dev_hint)
+
+        health_res = await _pc("GET", "/health", timeout=5.0)
         if health_res.get("status") != "ok":
             return health_res
         hdata = health_res.get("data") or {}
@@ -547,13 +574,13 @@ Required JSON Schema:
                 "replacement": params.get("replacement"),
                 "new_content": params.get("new_content"),
             }
-            return await self._pc_http("POST", "/files/edit", payload, timeout=30.0)
+            return await _pc("POST", "/files/edit", payload, timeout=30.0)
 
         if action in ("read_document", "read_file"):
             fpath = str(params.get("path") or params.get("source_path") or "").strip()
             if not fpath:
                 return {"status": "error", "error_code": "missing_path", "data": "path is required for read_document."}
-            res = await self._pc_http(
+            res = await _pc(
                 "POST",
                 "/files/read_document",
                 {
@@ -593,9 +620,9 @@ Required JSON Schema:
                 else:
                     return self._err("CONTRACT_ERROR", "source_path is required for /files/manage.", http_status=400, hint="Supply source_path from runtime_config.known_paths.")
             payload["source_path"] = src_path
-            return await self._pc_http("POST", "/files/manage", payload, timeout=20.0)
+            return await _pc("POST", "/files/manage", payload, timeout=20.0)
         if action in ("files_scan", "scan_files"):
-            return await self._pc_http("POST", "/files/scan", params, timeout=25.0)
+            return await _pc("POST", "/files/scan", params, timeout=25.0)
 
         prompt_text = params.get("instruction") or params.get("command") or params.get("app") or json.dumps({"action": action, "params": params})
         if action in ("launch_desktop_apps", "open_app"):
@@ -604,7 +631,7 @@ Required JSON Schema:
         elif action in ("pc_screenshots", "screenshot"):
             prompt_text = "Take a desktop screenshot right now, upload it via send_file_to_phone / tonypi files/upload, and return the file_id."
 
-        res = await self._pc_http(
+        res = await _pc(
             "POST",
             "/chat",
             {"message": str(prompt_text), "session_id": session_id, "turn_id": turn_id, "source_agent": "pi_bro", "llm_provider": self._active_provider},
@@ -730,6 +757,21 @@ Required JSON Schema:
                 period = str(params.get("period") or "today")
                 return {"status": "ok", "data": self.agent.bro_db.get_spend_summary(period=period), "error_code": None}
 
+            if action in ("get_health_summary", "health_summary", "health"):
+                days = int(params.get("days") or 7)
+                day = params.get("day")
+                if day:
+                    d = str(day)
+                    if d == "today":
+                        from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+                        d = _dt.now(_tz(_td(hours=5, minutes=30))).strftime("%Y-%m-%d")
+                    elif d == "yesterday":
+                        from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+                        d = (_dt.now(_tz(_td(hours=5, minutes=30))) - _td(days=1)).strftime("%Y-%m-%d")
+                    row = self.agent.bro_db.get_health_day(d)
+                    return {"status": "ok", "data": {"source_table": "health_daily", "day": d, "item": row}, "error_code": None}
+                return {"status": "ok", "data": self.agent.bro_db.get_health_summary(days=days), "error_code": None}
+
             if action in ("passive_whatsapp_journal", "query_whatsapp_notifications"):
                 rows = self.agent.bro_db.query_chat_journal(
                     contact=params.get("contact") or None,
@@ -818,7 +860,7 @@ Required JSON Schema:
                     dest = inbox_dir / f"adb_{uuid.uuid4().hex[:8]}_{Path(fpath).name}"
                     proc = await asyncio.to_thread(
                         subprocess.run,
-                        ["adb", "-s", "100.78.190.60:5555", "pull", fpath, str(dest)],
+                        ["adb", "-s", get_adb_target(), "pull", fpath, str(dest)],
                         capture_output=True,
                         text=True,
                         timeout=30,
@@ -879,7 +921,7 @@ Required JSON Schema:
                 folder = str(params.get("path") or params.get("folder") or "/sdcard/Download").strip()
                 proc = await asyncio.to_thread(
                     subprocess.run,
-                    ["adb", "-s", "100.78.190.60:5555", "shell", f"ls -lt {folder} | head -n 40"],
+                    ["adb", "-s", get_adb_target(), "shell", f"ls -lt {folder} | head -n 40"],
                     capture_output=True,
                     text=True,
                     timeout=15,
@@ -900,7 +942,7 @@ Required JSON Schema:
                         start_new_session=True,
                     )
                     try:
-                        o, e = p.communicate(timeout=20)
+                        o, e = p.communicate(timeout=120)
                         return p.returncode, o or "", e or "", False
                     except subprocess.TimeoutExpired:
                         try:
@@ -922,11 +964,70 @@ Required JSON Schema:
                         "status": "error",
                         "error_code": "pi_command_timeout",
                         "data": {"command": cmd, "returncode": rc, "output": out_txt, "timed_out": True},
+                        "hint": "Command exceeded 60s and was killed. Re-run it with run_pi_background(command=...) and poll with poll_pi_background(bg_id=...).",
                     }
                 return {
                     "status": "ok" if rc == 0 else "error",
                     "data": {"command": cmd, "returncode": rc, "output": out_txt},
                     "error_code": None if rc == 0 else "pi_command_failed",
+                }
+
+            if action == "run_pi_background":
+                cmd = str(params.get("command") or params.get("cmd") or "").strip()
+                if not cmd:
+                    return {"status": "error", "error_code": "missing_command", "data": "command is required for run_pi_background."}
+                bg_id = uuid.uuid4().hex[:8]
+                log_path = f"/tmp/bro_bg_{bg_id}.log"
+                pid_path = f"/tmp/bro_bg_{bg_id}.pid"
+                def _spawn(c: str, lp: str, pp: str):
+                    lf = open(lp, "w")
+                    pr = subprocess.Popen(
+                        c, shell=True, cwd="/home/tony/bro-pi",
+                        stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    Path(pp).write_text(str(pr.pid))
+                    return pr.pid
+                try:
+                    pid = await asyncio.to_thread(_spawn, cmd, log_path, pid_path)
+                except Exception as exc:
+                    return {"status": "error", "error_code": "bg_spawn_failed", "data": str(exc)}
+                return {
+                    "status": "ok",
+                    "data": {
+                        "bg_id": bg_id, "pid": pid, "log_path": log_path,
+                        "note": "Started detached. Poll with poll_pi_background(bg_id=...) until running=false, then read log_tail.",
+                    },
+                    "error_code": None,
+                }
+
+            if action == "poll_pi_background":
+                bg_id = str(params.get("bg_id") or "").strip()
+                if bg_id.startswith("bro_bg_"):
+                    bg_id = bg_id[len("bro_bg_"):]
+                if bg_id.endswith(".log"):
+                    bg_id = bg_id[:-4]
+                log_path = f"/tmp/bro_bg_{bg_id}.log"
+                pid_path = f"/tmp/bro_bg_{bg_id}.pid"
+                if not bg_id or not Path(log_path).exists():
+                    return {"status": "error", "error_code": "unknown_bg_id", "data": f"No background job log at {log_path}"}
+                def _poll(lp: str, pp: str):
+                    import os as _os
+                    running = False
+                    try:
+                        pid = int(Path(pp).read_text().strip())
+                        st = Path(f"/proc/{pid}/stat").read_text()
+                        state = st.rsplit(")", 1)[1].split()[0]
+                        running = state != "Z"
+                    except Exception:
+                        running = False
+                    tail = subprocess.run(["tail", "-c", "4000", lp], capture_output=True, text=True).stdout
+                    return running, tail
+                running, tail = await asyncio.to_thread(_poll, log_path, pid_path)
+                return {
+                    "status": "ok",
+                    "data": {"bg_id": bg_id, "running": running, "log_tail": tail[-4000:]},
+                    "error_code": None,
                 }
 
             if action == "push_file_to_pc":
@@ -942,7 +1043,7 @@ Required JSON Schema:
                     dest = inbox_dir / f"adb_{uuid.uuid4().hex[:8]}_{Path(fpath).name}"
                     proc = await asyncio.to_thread(
                         subprocess.run,
-                        ["adb", "-s", "100.78.190.60:5555", "pull", fpath, str(dest)],
+                        ["adb", "-s", get_adb_target(), "pull", fpath, str(dest)],
                         capture_output=True,
                         text=True,
                         timeout=30,
@@ -1086,6 +1187,7 @@ Required JSON Schema:
         message: str,
         attachment_ids: list[str],
         provider: str,
+        session_id: str = "default",
     ) -> dict[str, Any]:
         inbox_dir = Path("/home/tony/bro-pi/inbox")
         extracted_blocks: list[str] = []
@@ -1174,10 +1276,13 @@ Required JSON Schema:
             }
         return [
             _fn("run_pi_command", "Run a shell/sqlite3/python3 command on tonypi (/home/tony/bro-pi). Use for bro_state.db SQLite queries/updates/deletes, file checks, or Pi tasks.", {"command": {"type": "string"}}, ["command"]),
+            _fn("run_pi_background", "Start a long-running Pi command (tsc, build, scan, batch script) detached in the background. Returns bg_id + log_path. Use this instead of run_pi_command when the command may take more than ~30s.", {"command": {"type": "string"}}, ["command"]),
+            _fn("poll_pi_background", "Poll a background Pi job started with run_pi_background. Returns running (bool) and log_tail.", {"bg_id": {"type": "string"}}, ["bg_id"]),
             _fn("get_agenda", "Get agenda/plans from bro_state.db for a given day.", {"day": {"type": "string", "description": "today | tomorrow | YYYY-MM-DD"}}, ["day"]),
             _fn("create_reminder", "Create a reminder in bro_state.db.", {"title": {"type": "string"}, "trigger_time_ist": {"type": "string", "description": "YYYY-MM-DD HH:MM"}, "delay_seconds": {"type": "integer"}}, ["title"]),
             _fn("schedule_watch_job", "Schedule a durable watch/timer job for deferred/conditional checks.", {"description": {"type": "string"}, "target_host": {"type": "string"}, "expect_state": {"type": "string", "description": "timer | online | offline"}, "delay_seconds": {"type": "integer"}, "followup_instruction": {"type": "string"}}, ["description", "followup_instruction"]),
             _fn("get_spend_summary", "Get UPI/bank spend summary for today or month.", {"period": {"type": "string", "description": "today | month"}}, ["period"]),
+            _fn("get_health_summary", "Get health_daily summary (steps, sleep, screen time) for recent days or one day.", {"days": {"type": "integer", "description": "number of recent days (default 7)"}, "day": {"type": "string", "description": "today | yesterday | YYYY-MM-DD (optional)"}}),
             _fn("query_whatsapp_notifications", "Query passive WhatsApp notifications from chat_journal.", {"sender": {"type": "string"}, "query": {"type": "string"}, "limit": {"type": "integer"}}),
             _fn("search_file_index", "Search indexed files across pi, pc, phone; pass refresh_bucket='downloads'|'whatsapp' for live folder refresh.", {"query": {"type": "string"}, "device": {"type": "string"}, "bucket": {"type": "string"}, "refresh_bucket": {"type": "string"}}),
             _fn("read_document", "Extract text/images from PDF, DOCX, XLSX, PPTX, or code/text files (including /sdcard/... via ADB).", {"path": {"type": "string"}}, ["path"]),
@@ -1189,7 +1294,7 @@ Required JSON Schema:
             _fn("phone_action", "Execute live UI action on Galaxy S24 (accessibility_app_control, whatsapp_ui_read_reply, read_notifications).", {"action": {"type": "string"}, "goal": {"type": "string"}}, ["action", "goal"]),
             _fn("push_file_to_pc", "Upload a file/screenshot from Pi (or /sdcard/... via ADB) to Windows PC and optionally open it on the PC monitor.", {"path": {"type": "string"}, "show_on_monitor": {"type": "boolean"}, "target_dir": {"type": "string", "description": "'' or 'desktop'"}}, ["path"]),
             _fn("pc_edit", "Guarded PC file edit (F:\\BRO\\jarvis-pc or BRO_Workspace): creates .bak, applies edit, runs py_compile for .py, and rolls back automatically on failure.", {"path": {"type": "string"}, "target": {"type": "string"}, "replacement": {"type": "string"}, "new_content": {"type": "string"}}, ["path"]),
-            _fn("pc_action", "Execute action on Windows PC worker (launch_desktop_apps, pc_screenshots, pc_file_ops, read_document, pc_edit, shutdown_pc).", {"action": {"type": "string"}, "params": {"type": "object"}}, ["action"]),
+            _fn("pc_action", "Execute action on Windows PC worker OR laptop worker (launch_desktop_apps, pc_screenshots, pc_file_ops, read_document, pc_edit, shutdown_pc). Optional device='pc' (stark desktop) or 'laptop' (srini laptop); default auto-picks whichever is online.", {"action": {"type": "string"}, "params": {"type": "object"}, "device": {"type": "string", "description": "'pc' | 'laptop' | '' (auto)"}}, ["action"]),
             _fn("push_file_to_phone", "Send a Pi file (e.g. /home/tony/ups_on.py or /home/tony/shared/...) directly as an attachment into the phone chat.", {"path": {"type": "string"}}, ["path"]),
             _fn("save_skill", "Save or update a reusable skill playbook in brain/skills/<name>.md and broadcast brain_updated.", {"name": {"type": "string"}, "description": {"type": "string"}, "triggers": {"type": "array", "items": {"type": "string"}}, "instructions": {"type": "string"}}, ["name", "description", "instructions"]),
             _fn("manage_user_rule", "Add or delete a persistent rule in brain/user.md ONLY when explicitly requested.", {"rule_action": {"type": "string", "enum": ["add", "delete"]}, "rule_text": {"type": "string"}}, ["rule_action", "rule_text"]),
@@ -1200,7 +1305,7 @@ Required JSON Schema:
         message: str,
         session_id: str,
         turn_id: str,
-        max_steps: int = 12,
+        max_steps: int = 25,
         provider: str = "deepseek",
     ) -> dict[str, Any]:
         """Single-model closed-loop tool-calling harness (Read -> Plan -> Execute -> Observe/Validate -> Retry)."""
@@ -1239,17 +1344,14 @@ Operating Rules:
 3. If a tool fails (SQLite error, syntax error, empty search), inspect (`PRAGMA table_info`, `ls`, `refresh_bucket`), fix your command (use `python3 << 'EOF'` heredoc for complex scripts), and re-verify before replying.
 4. NEVER claim an action succeeded unless the tool returned `status == "ok"` and verified the change.
 5. NEVER stop mid-task or reply "I will check X next" / "அடுத்து X-ல பார்க்கிறேன்" — finish ALL tool calls in this turn before replying.
-6. Keep final voice/chat replies concise, natural, and in the user's language (Tamil or English)."""
+6. Keep final voice/chat replies concise, natural, and in the user's language (Tamil or English).
+7. Long-running commands (tsc, builds, scans, batch scripts > ~30s): use `run_pi_background` then `poll_pi_background` instead of `run_pi_command`."""
 
         convo: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         convo.extend(hist_msgs)
         convo.append({"role": "user", "content": message})
 
-        if provider == "nvidia":
-            nv_key, nv_mod = self.agent.bro_db.get_nvidia_config()
-            llm_wrapper: DeepSeekClient = NvidiaNimClient(api_key=nv_key, model_id=nv_mod)
-        else:
-            llm_wrapper = self.deepseek
+        llm_wrapper: DeepSeekClient = self._llm_for_provider(provider)
         client = llm_wrapper._get_client()
         tools = self._unified_tools_schema()
         step_results: dict[int, dict[str, Any]] = {}
@@ -1259,9 +1361,33 @@ Operating Rules:
         final_reply = ""
         promise_nudges = 0
         promise_re = re.compile(
-            r"(i will check|i'll check|let me check|next i will|checking now|will check next|அடுத்து\b|தேடுறேன்|பார்க்கிறேன்|செக் பண்றேன்)",
+            r"(i will check|i'll check|let me check|next i will|checking now|will check next|next turn|அடுத்து\b|அடுத்த turn|நிலுவை|தேடுறேன்|பார்க்கிறேன்|செக் பண்றேன்|இன்னும் incomplete|இன்னும் முடியல|இன்னும் முடியவில்லை|remaining work|still pending)",
             re.IGNORECASE,
         )
+        claim_re = re.compile(
+            r"(பண்ணிட்டேன்|ஆயிடுச்சு|ஆகிடுச்சு|முடிஞ்சிடுச்சு|முடிந்தது|சேவ் ஆயிடுச்சு|commit\s*ஆயிடுச்சு|"
+            r"schedule\s*பண்ணிட்டேன்|fix\s*பண்ணிட்டேன்|start\s*ஆயிடுச்சு|"
+            r"\b(done|completed|committed|fixed|scheduled|started|saved|created|updated|deleted|deployed|pushed|applied|installed|restarted)\b)",
+            re.IGNORECASE,
+        )
+        claim_nudges = 0
+        perm_nudges = 0
+        perm_re = re.compile(
+            r"(பண்ணட்டுமா|செய்யட்டுமா|தொடரட்டுமா|ஆரம்பிக்கட்டுமா|start\s*பண்ணட்டுமா|"
+            r"shall\s+i\b|should\s+i\b|want\s+me\s+to|do\s+you\s+want\s+me|"
+            r"ok\s*va\??|சொல்லுங்க)",
+            re.IGNORECASE,
+        )
+        import difflib as _difflib
+        _norm_txt = lambda t: " ".join(str(t or "").lower().split())
+        said_replies: list[str] = [m.get("content", "") for m in hist_msgs if m.get("role") == "assistant" and m.get("content")][-2:]
+        dup_nudges = 0
+
+        def _any_ok_step() -> bool:
+            return any(
+                not (isinstance(r, dict) and r.get("status") != "ok")
+                for r in step_results.values()
+            )
 
         for round_idx in range(max_steps):
             kwargs: dict[str, Any] = {
@@ -1279,6 +1405,20 @@ Operating Rules:
             tool_calls = getattr(msg, "tool_calls", None) or []
             if not tool_calls:
                 draft = (getattr(msg, "content", None) or "").strip()
+                if draft and dup_nudges < 2 and round_idx < max_steps - 1:
+                    _d = _norm_txt(draft)
+                    _is_dup = any(
+                        _difflib.SequenceMatcher(None, _d, _norm_txt(prev)).ratio() >= 0.90
+                        for prev in said_replies if prev
+                    )
+                    if _is_dup:
+                        dup_nudges += 1
+                        convo.append({"role": "assistant", "content": draft})
+                        convo.append({
+                            "role": "user",
+                            "content": "You already gave this exact reply earlier. Do NOT repeat it. Take a DIFFERENT approach: run a new tool call that makes real progress, or report a concrete new blocker with the exact error text.",
+                        })
+                        continue
                 if promise_nudges < 2 and round_idx < max_steps - 1 and draft and promise_re.search(draft):
                     promise_nudges += 1
                     convo.append({"role": "assistant", "content": draft})
@@ -1287,6 +1427,24 @@ Operating Rules:
                         "content": "Do NOT stop or say 'I will check next'. Execute the next tool call RIGHT NOW and only reply once you have the verified final answer.",
                     })
                     continue
+                if (not _any_ok_step()) and claim_nudges < 2 and round_idx < max_steps - 1 and draft and claim_re.search(draft):
+                    claim_nudges += 1
+                    convo.append({"role": "assistant", "content": draft})
+                    convo.append({
+                        "role": "user",
+                        "content": "STOP: you made ZERO tool calls this turn, so NOTHING was actually executed. You must NOT claim any action succeeded. Either call the required tool(s) NOW, or reply honestly that nothing was executed yet.",
+                    })
+                    continue
+                if perm_nudges < 2 and round_idx < max_steps - 1 and draft and perm_re.search(draft):
+                    perm_nudges += 1
+                    convo.append({"role": "assistant", "content": draft})
+                    convo.append({
+                        "role": "user",
+                        "content": "Do NOT ask the user for permission to continue. The user already told you to proceed. Call the next tool RIGHT NOW and finish the work; only ask for confirmation for irreversible/financial actions (payment, checkout, deleting data, sending money).",
+                    })
+                    continue
+                if draft:
+                    said_replies.append(draft)
                 final_reply = draft
                 break
 
@@ -1315,8 +1473,12 @@ Operating Rules:
                 except Exception:
                     targs = {}
 
+                rc_snippet = " ".join(str(rc or "").split())[:140]
+                arg_preview = ", ".join(f"{k}={str(v)[:40]}" for k, v in (targs or {}).items())[:120]
+                step_detail = f"{rc_snippet} ({arg_preview})" if rc_snippet and arg_preview else (rc_snippet or arg_preview)
+                step_job_id = f"{turn_id}:{step_seq}"
                 try:
-                    await self.agent.emit_live_step(session_id, f"Running {tname} (step {step_seq})...", status="running")
+                    await self.agent.emit_live_step(session_id, f"Step {step_seq}: {tname}", status="running", detail=step_detail, job_id=step_job_id)
                 except Exception:
                     pass
 
@@ -1355,7 +1517,9 @@ Operating Rules:
                     elif tname == "pc_action":
                         dev = "pc_worker"
                         act = str(targs.get("action") or "pc_file_ops")
-                        prm = targs.get("params") if isinstance(targs.get("params"), dict) else {}
+                        prm = dict(targs.get("params")) if isinstance(targs.get("params"), dict) else {}
+                        if targs.get("device"):
+                            prm["device"] = str(targs.get("device"))
                     else:
                         dev = "pi_bro"
                         act = tname
@@ -1368,6 +1532,20 @@ Operating Rules:
                     )
 
                 step_results[step_seq] = tres
+                step_ok = not (isinstance(tres, dict) and tres.get("status") != "ok")
+                done_detail = ""
+                if isinstance(tres, dict):
+                    done_detail = str(tres.get("error_code") or tres.get("message") or tres.get("data") or "")[:140]
+                try:
+                    await self.agent.emit_live_step(
+                        session_id,
+                        f"Step {step_seq}: {tname}",
+                        status="completed" if step_ok else "error",
+                        detail=done_detail or ("Done" if step_ok else "Failed"),
+                        job_id=step_job_id,
+                    )
+                except Exception:
+                    pass
                 await self._fts_note_outcome(tname, targs, tres)
                 if isinstance(tres, dict) and tres.get("status") != "ok":
                     sig = f"{tname}:{tres.get('error_code')}:{str(tres.get('data'))[:80]}"
@@ -1398,12 +1576,33 @@ Operating Rules:
                 temperature=0.3,
                 stream=bool(doc_images),
             )
+            if not (final_reply or "").strip() and step_results and getattr(self.agent, "client", None):
+                try:
+                    compact_steps = json.dumps(step_results, default=str, ensure_ascii=False)[:8000]
+                    gem_prompt = (
+                        f"User request: {message}\n\n"
+                        f"Executed tool results (JSON):\n{compact_steps}\n\n"
+                        "Write a concise 2-4 bullet human summary (in the user's language) stating what succeeded and any exact blocker/error. "
+                        "Do NOT print 'Step 1', 'Step 2', raw stdout, or JSON."
+                    )
+                    gem_resp = await asyncio.to_thread(
+                        self.agent._generate_content_with_retry,
+                        model=self.agent.config.gemini_model,
+                        contents=gem_prompt,
+                    )
+                    gem_txt = (getattr(gem_resp, "text", None) or "").strip()
+                    if gem_txt:
+                        final_reply = gem_txt
+                except Exception as exc:
+                    logger.warning("Gemini fallback summary failed: %s", exc)
 
         if turn_id:
             self._is_watch_followup_turn.pop(turn_id, None)
         cits = self.agent._turn_citations.pop(turn_id, []) if turn_id else []
         imgs = self.agent._turn_images.pop(turn_id, []) if turn_id else []
         atts = self.agent._turn_attachments.pop(turn_id, []) if turn_id else []
+        if (not _any_ok_step()) and final_reply and claim_re.search(final_reply):
+            final_reply = "⚠️ No tool was executed this turn — nothing was actually changed.\n\n" + final_reply
         if final_reply and ("DSML" in final_reply):
             import re as _re
             final_reply = _re.sub(r"<[｜|]DSML[｜|].*$", "", final_reply, flags=_re.DOTALL).strip()
@@ -1421,9 +1620,11 @@ Operating Rules:
         provider = (llm_provider or self.agent.bro_db.get_llm_provider() or "gemini").strip().lower()
         if provider == "on_device":
             provider = "gemini"
+        if provider == "nimotron":
+            provider = "nvidia"
         self._active_provider = provider
         if attachment_ids:
-            return await self._handle_attached_turn(message, attachment_ids, provider)
+            return await self._handle_attached_turn(message, attachment_ids, provider, session_id=session_id)
         if turn_id and is_watch_followup:
             self._is_watch_followup_turn[turn_id] = True
         if provider in ("deepseek", "nvidia"):
@@ -1514,7 +1715,7 @@ Operating Rules:
             return batch_res
 
         _fast_read_actions = {
-            "answer_directly", "get_agenda", "get_spend_summary",
+            "answer_directly", "get_agenda", "get_spend_summary", "get_health_summary",
             "query_whatsapp_notifications", "create_reminder",
             "schedule_watch_job", "ups_servo_control",
             "get_phone_network_info", "web_search",
@@ -1594,7 +1795,7 @@ Rules:
 - NEVER tell the user a device is offline or ask them to turn on PC/UPS UNLESS `error_type == "DEVICE_OFFLINE"`.
 - For `EXECUTION_TIMEOUT`, `INVALID_PATH`, or `CONTRACT_ERROR`, explain the exact cause and next step clearly (the device IS online).
 - NEVER say 'I will check X next' or 'அடுத்து X-ல பார்க்கிறேன்' — there is NO background continuation after this reply. Summarize only what was already checked and found.
-- NEVER ask the user for permission to continue a read-only search/lookup (e.g. 'தொடர்ந்து சர்ச் பண்ணட்டுமா?'). Only ask confirmation for irreversible/financial actions."""
+- NEVER ask the user for permission to continue a read-only search/lookup or a code-edit batch (e.g. 'தொடர்ந்து சர்ச் பண்ணட்டுமா?', 'start பண்ணட்டுமா?'). Only ask confirmation for irreversible/financial actions."""
         cfg = types.GenerateContentConfig(
             system_instruction=self.agent._build_system_instruction(query=message, session_id=session_id),
             temperature=0.3,
@@ -1627,10 +1828,12 @@ Rules:
                     config=cfg,
                 )
                 reply = (getattr(resp, "text", None) or "").strip()
-        except Exception:
+        except Exception as exc:
+            logger.warning("FINAL_SUMMARY_FAILED: %s: %s", type(exc).__name__, exc)
             reply = ""
 
         if not reply:
+            logger.warning("FINAL_SUMMARY_EMPTY -> using _format_safe_fallback_reply (steps=%d)", len(results))
             reply = self._format_safe_fallback_reply(results)
 
         if turn_id:
@@ -1651,11 +1854,12 @@ Rules:
 
     @staticmethod
     def _format_safe_fallback_reply(results: dict[int, dict[str, Any]]) -> str:
-        """Build a concise human-readable fallback without dumping raw JSON/code blobs."""
+        """Return only the last meaningful result or blocker without dumping Step 1/Step 2 lines."""
         if not results:
             return "No steps were executed. Please try rephrasing your request."
-        lines: list[str] = []
-        for sid, res in results.items():
+        last_ok = ""
+        last_err = ""
+        for _, res in results.items():
             if not isinstance(res, dict):
                 continue
             status = str(res.get("status") or "unknown")
@@ -1665,13 +1869,16 @@ Rules:
                 snippet = str(data.get("output") or data.get("reply") or data.get("note") or data.get("error") or "").strip()
             else:
                 snippet = str(data or "").strip()
-            # Strip long code/JSON blocks from fallback text
             if snippet.startswith("{") or snippet.startswith("[") or "```" in snippet:
                 snippet = ""
-            snippet = " ".join(snippet.split())[:180]
-            if status == "ok":
-                lines.append(f"Step {sid}: {snippet or 'Completed.'}")
-            else:
+            snippet = " ".join(snippet.split())[:220]
+            if status == "ok" and snippet:
+                last_ok = snippet
+            elif status != "ok":
                 reason = err or "failed"
-                lines.append(f"Step {sid} ({reason}): {snippet or 'Unable to complete.'}")
-        return "\n".join(lines[:4]) if lines else "Task finished, but no summary text was generated."
+                last_err = f"{reason}: {snippet}" if snippet else reason
+        if last_ok:
+            return last_ok
+        if last_err:
+            return f"Blocked ({last_err})"
+        return "Task finished, but no summary text was generated."

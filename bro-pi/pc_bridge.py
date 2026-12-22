@@ -20,16 +20,51 @@ class PCBridge:
         self.state = state
         self.ssh = PCSSHTools(config)
 
-    def _candidate_pc_urls(self) -> list[str]:
+    def _candidate_pc_urls(self, device: str | None = None) -> list[str]:
         urls: list[str] = []
         primary = (self.config.pc_agent_url or "").strip().rstrip("/")
-        if primary:
-            urls.append(primary)
-        for extra in os.getenv("PC_AGENT_FALLBACK_URLS", "http://100.127.60.87:8766").split(","):
-            u = extra.strip().rstrip("/")
+        fallbacks = list(getattr(self.config, "pc_agent_fallback_urls", []) or [])
+        if not fallbacks:
+            fallbacks = [
+                u.strip().rstrip("/")
+                for u in os.getenv("PC_AGENT_FALLBACK_URLS", "http://100.127.60.87:8766").split(",")
+                if u.strip()
+            ]
+        dev = (device or "").strip().lower()
+        if dev in ("laptop", "lap", "srini", "laptop_worker"):
+            ordered = fallbacks + ([primary] if primary else [])
+        else:
+            ordered = ([primary] if primary else []) + fallbacks
+        for u in ordered:
             if u and u not in urls:
                 urls.append(u)
         return urls
+
+    def resolve_pc_url(self, device: str | None = None, force: bool = False) -> str:
+        """Return the first online PC/laptop agent URL (cached ~15s). device='laptop' prefers the laptop."""
+        import time as _t
+
+        now = _t.time()
+        cache = getattr(self, "_url_cache", None)
+        if not force and cache and (now - cache.get("ts", 0)) < 15 and cache.get("device") == (device or ""):
+            return cache.get("url") or ""
+        candidates = self._candidate_pc_urls(device)
+        chosen = ""
+        for url in candidates:
+            try:
+                with httpx.Client(timeout=self.config.pc_health_timeout_sec) as client:
+                    resp = client.get(f"{url}/health")
+                if resp.status_code == 200:
+                    chosen = url
+                    break
+            except Exception:
+                continue
+        if not chosen and candidates:
+            chosen = candidates[0]
+        self._url_cache = {"ts": now, "url": chosen, "device": device or ""}
+        if chosen:
+            self._last_online_pc_url = chosen
+        return chosen
 
     def _active_pc_url(self) -> str:
         return getattr(self, "_last_online_pc_url", "") or (self.config.pc_agent_url or "").rstrip("/")

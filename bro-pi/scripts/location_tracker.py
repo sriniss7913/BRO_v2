@@ -7,7 +7,34 @@ from datetime import datetime, timezone, timedelta
 
 IST = timezone(timedelta(hours=5, minutes=30))
 DB = "/home/tony/bro-pi/bro_state.db"
-SERIAL = "100.78.190.60:5555"
+def _detect_serial():
+    import os
+    env = os.getenv("BRO_PHONE_ADB", "").strip()
+    if env:
+        return env
+    try:
+        out = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=10).stdout
+        for line in out.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "device":
+                return parts[0]
+    except Exception:
+        pass
+    env2 = os.getenv("PHONE_ADB_TARGET", "").strip()
+    if env2:
+        return env2
+    try:
+        import sys as _sys
+        _sys.path.insert(0, "/home/tony/bro-pi")
+        import phone_adb_discover
+        ep = phone_adb_discover.discover("100.78.190.60")
+        if ep:
+            return ep
+    except Exception:
+        pass
+    return "100.78.190.60:34695"
+
+SERIAL = _detect_serial()
 WAIT_FIX = 15   # seconds to wait for a fresh GPS/network fix
 
 def adb(*args, timeout=30):

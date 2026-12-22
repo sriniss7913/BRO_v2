@@ -187,6 +187,7 @@ class BroPiAgent:
             on_morning_briefing=self._run_morning_briefing,
             on_whatsapp_digest=self._run_whatsapp_digest,
             on_weekly_review=self._run_weekly_review,
+            on_evening_wrap=self._run_evening_wrap,
         )
         self.client = genai.Client(api_key=self.config.gemini_api_key, http_options=types.HttpOptions(timeout=12000)) if self.config.gemini_api_key else None
         self._progress: dict[str, str] = {}
@@ -314,7 +315,7 @@ class BroPiAgent:
             entries = await asyncio.to_thread(self._crawl_pi_files, bucket if scope == "bucket" else None)
             return self.bro_db.upsert_file_index("pi", entries, prune_bucket=bucket if scope == "bucket" else None, full_prune=(scope == "full"))
         if dev == "pc":
-            pc_url = self.config.pc_agent_url.rstrip("/")
+            pc_url = (self.bridge.resolve_pc_url() or self.config.pc_agent_url or "").rstrip("/")
             if not pc_url or not self.config.pc_agent_token:
                 return {"ok": False, "error": "PC not configured"}
             try:
@@ -407,6 +408,31 @@ class BroPiAgent:
         )
         self.bro_db.add_log("pi", "INFO", "whatsapp_digest", "WhatsApp digest pushed to phone", session_id="default")
 
+    async def _run_evening_wrap(self) -> None:
+        import importlib.util as _ilu
+        from pathlib import Path as _P
+
+        script = _P(__file__).resolve().parent / "scripts" / "pa_playbook.py"
+        spec = _ilu.spec_from_file_location("pa_playbook", script)
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        res = await asyncio.to_thread(mod.build_evening_wrap, self.bro_db.db_path)
+        text = str(res.get("text") or "").strip()
+        if not text:
+            return
+        await self.ws_hub.send_to(
+            "phone",
+            {
+                "type": "watch_job_alert",
+                "job_id": "evening_wrap",
+                "session_id": "default",
+                "title": "Evening Wrap",
+                "message": text,
+                "speak": True,
+            },
+        )
+        self.bro_db.add_log("pi", "INFO", "evening_wrap", "Evening wrap pushed to phone", session_id="default")
+
     async def _run_weekly_review(self) -> None:
         import importlib.util as _ilu
         from pathlib import Path as _P
@@ -468,6 +494,33 @@ class BroPiAgent:
                     "timestamp": now_iso,
                 },
             )
+        # PA playbook lifecycle nudges (T-24h / T-2h / T-1h / T+0 / T+1h) via pa_nudges gate
+        try:
+            import importlib.util as _ilu
+            from pathlib import Path as _P
+
+            _script = _P(__file__).resolve().parent / "scripts" / "pa_playbook.py"
+            _spec = _ilu.spec_from_file_location("pa_playbook", _script)
+            _mod = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(_mod)
+            nudges = await asyncio.to_thread(_mod.tick, self.bro_db.db_path)
+            for n in nudges or []:
+                await self.ws_hub.send_to(
+                    "phone",
+                    {
+                        "type": "watch_job_alert",
+                        "job_id": f"pa_{n.get('stage', 'nudge')}",
+                        "session_id": "default",
+                        "title": n.get("title") or "PA Nudge",
+                        "message": n.get("message") or "",
+                        "speak": True,
+                        "plan_id": n.get("plan_id"),
+                        "priority": n.get("priority"),
+                        "timestamp": now_iso,
+                    },
+                )
+        except Exception as exc:
+            self.bro_db.add_log("pi", "WARN", "pa_playbook", f"tick failed: {exc}", session_id="default")
 
     def _schedule_pc_retry(self, command: str, reason: str, delay_sec: int = 60) -> dict[str, Any]:
         jid = self._active_turn_id or f"retry-{uuid.uuid4().hex[:8]}"
@@ -863,7 +916,7 @@ class BroPiAgent:
         def _delegate_to_pc_inner(task: str, critical: bool = True, queue_if_offline: bool = False) -> dict[str, Any]:
             import httpx
 
-            pc_url = self.config.pc_agent_url.rstrip("/")
+            pc_url = (self.bridge.resolve_pc_url() or self.config.pc_agent_url or "").rstrip("/")
             if pc_url and self.config.pc_agent_token:
                 headers = {"Authorization": f"Bearer {self.config.pc_agent_token}"}
                 try:
@@ -1056,7 +1109,7 @@ class BroPiAgent:
             if act == "delete" and not confirmed:
                 return {"ok": False, "requires_confirmation": True, "error": f"Confirm deletion of {source_path} with confirmed=True."}
             if dev == "pc":
-                pc_url = self.config.pc_agent_url.rstrip("/")
+                pc_url = (self.bridge.resolve_pc_url() or self.config.pc_agent_url or "").rstrip("/")
                 with httpx.Client(timeout=15.0) as client:
                     if act == "send_to_chat":
                         r = client.post(
@@ -2127,7 +2180,7 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
         if req.action == "show_on_monitor":
             import httpx
 
-            pc_url = agent.config.pc_agent_url.rstrip("/")
+            pc_url = (agent.bridge.resolve_pc_url() or agent.config.pc_agent_url or "").rstrip("/")
             if pc_url:
                 try:
                     async with httpx.AsyncClient(timeout=8.0) as client:
@@ -2710,13 +2763,92 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
             async with live_client.aio.live.connect(model=live_model, config=live_cfg) as live_session:
                 await websocket.send_text(json.dumps({"type": "ready", "model": live_model}))
 
+                # --- Offline voiceprint gate (speaker verification) ---
+                vp_enabled = False
+                vp_ref = None
+                vp_threshold = 0.75
+                try:
+                    import voiceprint as _vp
+                    vp_ref = _vp.load_embedding()
+                    vp_threshold = float(getattr(_vp, "THRESHOLD", 0.75))
+                    vp_enabled = vp_ref is not None
+                except Exception as _e:
+                    agent.bro_db.add_log(
+                        device="pi", session_id=session_id, level="WARN",
+                        component="voiceprint",
+                        message=f"voiceprint init failed: {_e}", details={},
+                    )
+                vp_gate_open = not vp_enabled
+                vp_buf = bytearray()
+                vp_need_bytes = 16000 * 2 * 3  # 3s of 16k mono int16 PCM
+                if vp_enabled:
+                    agent.bro_db.add_log(
+                        device="pi", session_id=session_id, level="INFO",
+                        component="voiceprint",
+                        message="voiceprint gate armed (3s verify, threshold=%.2f)" % vp_threshold,
+                        details={"threshold": vp_threshold},
+                    )
+
                 async def _ws_to_gemini() -> None:
+                    nonlocal vp_gate_open
                     while not switch_requested.is_set():
                         msg = await websocket.receive()
                         if msg.get("type") == "websocket.disconnect":
                             break
                         raw_bytes = msg.get("bytes")
                         if raw_bytes:
+                            if not vp_gate_open:
+                                vp_buf.extend(raw_bytes)
+                                if len(vp_buf) < vp_need_bytes:
+                                    continue
+                                score = 0.0
+                                try:
+                                    import numpy as _np
+                                    import voiceprint as _vp
+                                    pcm = _np.frombuffer(
+                                        bytes(vp_buf[:vp_need_bytes]), dtype=_np.int16
+                                    ).astype(_np.float32) / 32768.0
+                                    emb = await asyncio.to_thread(_vp.embed_wav, pcm)
+                                    score = _vp.cosine(vp_ref, emb)
+                                except Exception as _e:
+                                    agent.bro_db.add_log(
+                                        device="pi", session_id=session_id, level="ERROR",
+                                        component="voiceprint",
+                                        message=f"verify error: {_e}", details={},
+                                    )
+                                if score >= vp_threshold:
+                                    vp_gate_open = True
+                                    agent.bro_db.add_log(
+                                        device="pi", session_id=session_id, level="INFO",
+                                        component="voiceprint",
+                                        message=f"speaker verified score={score:.3f}",
+                                        details={"score": round(score, 3)},
+                                    )
+                                    try:
+                                        await websocket.send_text(json.dumps(
+                                            {"type": "speaker_verified", "score": round(score, 3)}
+                                        ))
+                                    except Exception:
+                                        pass
+                                    await live_session.send_realtime_input(
+                                        audio=types.Blob(data=bytes(vp_buf), mime_type="audio/pcm;rate=16000")
+                                    )
+                                    vp_buf.clear()
+                                else:
+                                    agent.bro_db.add_log(
+                                        device="pi", session_id=session_id, level="WARN",
+                                        component="voiceprint",
+                                        message=f"Rejected speaker score={score:.3f}",
+                                        details={"score": round(score, 3)},
+                                    )
+                                    try:
+                                        await websocket.send_text(json.dumps(
+                                            {"type": "speaker_rejected", "score": round(score, 3)}
+                                        ))
+                                    except Exception:
+                                        pass
+                                    vp_buf.clear()
+                                continue
                             await live_session.send_realtime_input(
                                 audio=types.Blob(data=raw_bytes, mime_type="audio/pcm;rate=16000")
                             )

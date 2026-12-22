@@ -31,9 +31,10 @@ def _parse_ist(raw: str) -> datetime | None:
         return None
 
 
-def _weather_line() -> str:
+def _weather_line(lat: float | None = None, lon: float | None = None) -> str:
     try:
-        url = "https://wttr.in/?format=%l:+%c+%t+(feels+%f)"
+        loc = f"{lat:.4f},{lon:.4f}" if (lat is not None and lon is not None) else ""
+        url = f"https://wttr.in/{loc}?format=%c+%t+(feels+%f)"
         req = urllib.request.Request(url, headers={"User-Agent": "curl/8.0"})
         with urllib.request.urlopen(req, timeout=5) as r:
             txt = r.read().decode("utf-8", "ignore").strip()
@@ -41,6 +42,29 @@ def _weather_line() -> str:
     except Exception:
         return ""
 
+
+
+def _location_line(db_path: Path | str = DB_PATH) -> str:
+    """Latest known location from location_history (hourly tracker)."""
+    try:
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            r = conn.execute(
+                "SELECT ts_ist, address, lat, lon, source FROM location_history ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        if not r:
+            return ""
+        addr = (r["address"] or "").strip()
+        # keep the short readable part: first 2 comma segments
+        parts = [x.strip() for x in addr.split(",") if x.strip()]
+        short = ", ".join(parts[:3]) if parts else f"{r['lat']:.4f},{r['lon']:.4f}"
+        ts = (r["ts_ist"] or "")[-8:-3]  # HH:MM
+        return f"{short} (as of {ts} IST)"
+    except Exception:
+        return ""
 
 def build_briefing(db_path: Path | str = DB_PATH) -> dict:
     now = datetime.now(IST)
@@ -101,7 +125,38 @@ def build_briefing(db_path: Path | str = DB_PATH) -> dict:
         lines.append(f"Yesterday spend: Rs {y_spend:.0f} (top: {top[0]} Rs {top[1]:.0f})")
     else:
         lines.append("Yesterday spend: none recorded")
-    w = _weather_line()
+    try:
+        _hc = sqlite3.connect(str(db_path))
+        _hc.row_factory = sqlite3.Row
+        try:
+            _r = _hc.execute("SELECT * FROM health_daily WHERE day=?", (yesterday.strftime("%Y-%m-%d"),)).fetchone()
+        finally:
+            _hc.close()
+        hrow = dict(_r) if _r else {}
+        hparts = []
+        if hrow.get("steps"):
+            hparts.append(f"{hrow['steps']} steps")
+        if hrow.get("sleep_minutes"):
+            hparts.append(f"{hrow['sleep_minutes']/60:.1f}h sleep")
+        if hrow.get("screen_time_min"):
+            hparts.append(f"{hrow['screen_time_min']}m screen")
+        if hparts:
+            lines.append("Health (yesterday): " + ", ".join(hparts))
+    except Exception:
+        pass
+    loc = _location_line(db_path)
+    if loc:
+        lines.append(f"Location: {loc}")
+    _wlat = _wlon = None
+    try:
+        _wc = sqlite3.connect(str(db_path))
+        _wr = _wc.execute("SELECT lat, lon FROM location_history ORDER BY id DESC LIMIT 1").fetchone()
+        _wc.close()
+        if _wr:
+            _wlat, _wlon = _wr[0], _wr[1]
+    except Exception:
+        pass
+    w = _weather_line(_wlat, _wlon)
     if w:
         lines.append(f"Weather: {w}")
 

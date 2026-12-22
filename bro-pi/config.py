@@ -77,6 +77,13 @@ class PiConfig:
     # Windows PC Bridge
     pc_agent_url: str = field(default_factory=lambda: os.getenv("PC_AGENT_URL", "").rstrip("/"))
     pc_agent_token: str = field(default_factory=lambda: os.getenv("PC_AGENT_TOKEN", ""))
+    pc_agent_fallback_urls: list[str] = field(
+        default_factory=lambda: [
+            u.strip().rstrip("/")
+            for u in os.getenv("PC_AGENT_FALLBACK_URLS", "http://100.127.60.87:8766").split(",")
+            if u.strip()
+        ]
+    )
     pc_mac_address: str = field(default_factory=lambda: os.getenv("PC_MAC_ADDRESS", "").strip())
     pc_ssh_user: str = field(default_factory=lambda: os.getenv("PC_SSH_USER", "srini").strip())
     pc_ssh_host: str = field(default_factory=lambda: os.getenv("PC_SSH_HOST", "").strip())

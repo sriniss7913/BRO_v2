@@ -238,6 +238,25 @@ class BroStateDB:
                     conversation_id TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS health_daily (
+                    day TEXT PRIMARY KEY,
+                    steps INTEGER NOT NULL DEFAULT 0,
+                    distance_m REAL NOT NULL DEFAULT 0,
+                    active_calories REAL NOT NULL DEFAULT 0,
+                    sleep_minutes INTEGER NOT NULL DEFAULT 0,
+                    sleep_source TEXT NOT NULL DEFAULT '',
+                    screen_time_min INTEGER NOT NULL DEFAULT 0,
+                    inactive_minutes INTEGER NOT NULL DEFAULT 0,
+                    heart_rate_avg REAL NOT NULL DEFAULT 0,
+                    heart_rate_min REAL NOT NULL DEFAULT 0,
+                    heart_rate_max REAL NOT NULL DEFAULT 0,
+                    spo2_avg REAL NOT NULL DEFAULT 0,
+                    weight_kg REAL NOT NULL DEFAULT 0,
+                    watch_used INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL DEFAULT 'phone',
+                    raw_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             for col_sql in (
@@ -744,6 +763,97 @@ class BroStateDB:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    # ---------------- HEALTH (Health Connect / screen-time sleep inference) ----------------
+    _HEALTH_FIELDS = (
+        "steps", "distance_m", "active_calories", "sleep_minutes", "sleep_source",
+        "screen_time_min", "inactive_minutes", "heart_rate_avg", "heart_rate_min",
+        "heart_rate_max", "spo2_avg", "weight_kg", "watch_used", "source", "raw_json",
+    )
+
+    @staticmethod
+    def infer_sleep_minutes(screen_time_min: int, inactive_minutes: int, first_use: str = "", last_use: str = "") -> int:
+        """Fallback sleep estimate when no watch sleep data exists.
+        Uses the longest overnight inactivity window (screen off + no unlocks).
+        Conservative: caps at 10h, requires >= 3h of inactivity to count."""
+        try:
+            inactive = int(inactive_minutes or 0)
+        except Exception:
+            inactive = 0
+        if inactive < 180:
+            return 0
+        return min(inactive, 600)
+
+    def upsert_health_daily(self, day: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Insert/merge one day of health data. Only non-empty fields overwrite existing values."""
+        day = str(day or "").strip()[:10]
+        if not day:
+            raise ValueError("day (YYYY-MM-DD) is required")
+        now = _utc_now()
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM health_daily WHERE day = ?", (day,)).fetchone()
+            cur = dict(row) if row else {f: (0 if f not in ("sleep_source", "source", "raw_json") else ("{}" if f == "raw_json" else "")) for f in self._HEALTH_FIELDS}
+            for f in self._HEALTH_FIELDS:
+                if f not in payload:
+                    continue
+                v = payload.get(f)
+                if v is None or v == "":
+                    continue
+                if f == "raw_json":
+                    cur[f] = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+                elif f in ("sleep_source", "source"):
+                    cur[f] = str(v)
+                elif f == "watch_used":
+                    cur[f] = 1 if v else 0
+                else:
+                    try:
+                        cur[f] = float(v) if f in ("distance_m", "active_calories", "heart_rate_avg", "heart_rate_min", "heart_rate_max", "spo2_avg", "weight_kg") else int(float(v))
+                    except Exception:
+                        continue
+            # Sleep fallback: no watch sleep -> infer from screen-off inactivity
+            if not cur.get("sleep_minutes") and cur.get("inactive_minutes"):
+                inferred = self.infer_sleep_minutes(cur.get("screen_time_min", 0), cur.get("inactive_minutes", 0))
+                if inferred:
+                    cur["sleep_minutes"] = inferred
+                    cur["sleep_source"] = "inferred_inactivity"
+            cols = ("day",) + self._HEALTH_FIELDS + ("updated_at",)
+            vals = [day] + [cur.get(f) for f in self._HEALTH_FIELDS] + [now]
+            self._conn.execute(
+                f"INSERT INTO health_daily ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)}) "
+                f"ON CONFLICT(day) DO UPDATE SET " + ",".join(f"{c}=excluded.{c}" for c in cols[1:]),
+                vals,
+            )
+            self._conn.commit()
+            return self.get_health_day(day) or {}
+
+    def get_health_day(self, day: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM health_daily WHERE day = ?", (day,)).fetchone()
+            return dict(row) if row else None
+
+    def get_health_summary(self, days: int = 7) -> dict[str, Any]:
+        days = max(1, min(int(days or 7), 90))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM health_daily ORDER BY day DESC LIMIT ?", (days,)
+            ).fetchall()
+        items = [dict(r) for r in rows]
+        if not items:
+            return {"status": "empty", "count": 0, "days": days, "items": []}
+        def _avg(key: str) -> float:
+            vals = [float(i.get(key) or 0) for i in items if float(i.get(key) or 0) > 0]
+            return round(sum(vals) / len(vals), 1) if vals else 0
+        return {
+            "status": "ok",
+            "count": len(items),
+            "days": days,
+            "latest": items[0],
+            "avg_steps": round(_avg("steps")),
+            "avg_sleep_minutes": round(_avg("sleep_minutes")),
+            "avg_screen_time_min": round(_avg("screen_time_min")),
+            "avg_heart_rate": _avg("heart_rate_avg"),
+            "items": items,
+        }
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
@@ -840,12 +950,36 @@ class BroStateDB:
         except Exception:
             month_key = _dt.now().strftime("%Y-%m")
         d = "credit" if (direction or "").strip().lower() == "credit" else "debit"
-        if d == "credit":
-            snip_l = f"{merchant} {raw_snippet}".lower()
-            promo_kw = ("cashback", "pre-approved", "loan offer", "eligible for", "apply now", "win up to", "voucher", "reward points", "credit limit")
-            if any(k in snip_l for k in promo_kw):
-                return {"tx_id": "filtered-promo", "filtered": True, "reason": "promotional_or_loan_alert"}, False
+        snip_l = f"{merchant} {raw_snippet}".lower()
+        # Direction correction: UPI "paid you" / "received from" / "credited" phrasing is always a credit
+        credit_kw = ("paid you", "sent you", "received from", "credited with", "credited by", "refund of")
+        direction_corrected = False
+        if d == "debit" and any(k in snip_l for k in credit_kw):
+            d = "credit"
+            direction_corrected = True
+        # Promo / ad filter (applies to both directions)
+        promo_kw = ("cashback", "pre-approved", "loan offer", "eligible for", "apply now", "win up to", "voucher", "reward points", "credit limit", "pts per", "apply & link", "still spending without rewards", "spend and get")
+        if any(k in snip_l for k in promo_kw):
+            return {"tx_id": "filtered-promo", "filtered": True, "reason": "promotional_or_loan_alert"}, False
         amt = round(float(amount), 2)
+        if direction_corrected:
+            # "paid you" app notification usually duplicates the bank SMS credit - skip if a matching credit exists within 15 min
+            try:
+                _ts_dt = _dt.fromisoformat(ts.replace("Z", "+00:00"))
+                with self._lock:
+                    _rows = self._conn.execute(
+                        "SELECT * FROM transactions WHERE direction = 'credit' AND ABS(amount - ?) < 0.01",
+                        (amt,),
+                    ).fetchall()
+                for _r in _rows:
+                    try:
+                        _r_dt = _dt.fromisoformat(str(_r["timestamp"]).replace("Z", "+00:00"))
+                        if abs((_r_dt - _ts_dt).total_seconds()) <= 900:
+                            return dict(_r), False
+                    except Exception:
+                        continue
+            except Exception:
+                pass
         merch = (merchant or "").strip()[:120]
         cat = (category or "").strip() or self.classify_transaction(merch, raw_snippet, d)
         dedupe = self._compute_tx_dedupe_hash(d, amt, upi_ref, merch, ts)
@@ -1065,6 +1199,8 @@ class BroStateDB:
 
     def set_llm_provider(self, provider: str) -> str:
         norm = (provider or "gemini").strip().lower()
+        if norm in ("nimotron", "nvidia_nim", "nemotron"):
+            norm = "nvidia"
         if norm not in ("deepseek", "nvidia", "gemini", "on_device"):
             norm = "gemini"
         with self._lock:

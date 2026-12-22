@@ -4,7 +4,12 @@
 Watches chat_journal for new WhatsApp/SMS travel & event notifications and
 upserts matching items into plans (bro_state.db) + agenda.md.
 """
-import os, re, json, time, signal, sqlite3, hashlib, datetime
+import os, re, json, time, signal, sqlite3, hashlib, datetime, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import entity_linker
+except Exception as _e:
+    entity_linker = None
 
 DB = '/home/tony/bro-pi/bro_state.db'
 MEM_DIR = '/mnt/ssd/bro-memory'
@@ -117,8 +122,31 @@ def poll_once(conn):
                 append_agenda(title, event_time, src)
                 log(f'new plan: {title} @ {event_time} ({src})')
     conn.commit()
+    if entity_linker is not None and max_row != cursor:
+        try:
+            res = entity_linker.link_new_rows(conn, cursor)
+            if res.get('mentions') or res.get('links'):
+                log(f"entity_linker: +{res.get('mentions',0)} mentions, +{res.get('links',0)} links")
+        except Exception as e:
+            log(f'entity_linker warn: {e}')
     if max_row != cursor:
         set_cursor(max_row)
+    # place entities from new location_history rows
+    if entity_linker is not None:
+        try:
+            lc = conn.execute("SELECT value FROM config_kv WHERE key='entity_linker_loc_cursor'").fetchone()
+            lcur = int(lc[0]) if lc else 0
+            mx = conn.execute('SELECT COALESCE(MAX(id),0) FROM location_history').fetchone()[0]
+            if mx > lcur:
+                pm, pl = entity_linker.link_location_places(conn)
+                conn.commit()
+                conn.execute("INSERT INTO config_kv(key,value,updated_at) VALUES('entity_linker_loc_cursor',?,datetime('now')) "
+                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at", (str(mx),))
+                conn.commit()
+                if pm or pl:
+                    log(f'place_linker: +{pm} mentions, +{pl} place_visit links (loc up to {mx})')
+        except Exception as e:
+            log(f'place_linker warn: {e}')
     return max_row
 
 
