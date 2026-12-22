@@ -378,17 +378,7 @@ fun BroApp() {
         } finally {
             checkpointLoaded = true
         }
-        try {
-            // Init on-device model ONCE on startup - NOT in Composable body to avoid recompose loops
-            com.example.bro.agent.OnDeviceLlmManager.customModelDirPath = customModelDirPath
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                com.example.bro.agent.OnDeviceLlmManager.init(context)
-            }
-        } catch (error: Exception) {
-            Log.e("BRO_MAIN", "Could not initialize the on-device model.", error)
-        } finally {
-            startupReady = true
-        }
+        startupReady = true
     }
 
     com.example.bro.network.GroqRepository.providerMode = providerMode
@@ -1192,8 +1182,7 @@ fun BroApp() {
             val options = listOf(
                 Triple("deepseek", "DeepSeek V4.1 Flash", "deepseek-flash · Fast + thinking for PC"),
                 Triple("nvidia", "NVIDIA NIM (Free)", "${bridgeConfig.nvidiaModel} · Free NIM API"),
-                Triple("gemini", "Gemini 3.5 Flash-Lite", "gemini-3.5-flash-lite · Default Hub"),
-                Triple("on_device", "On-Device", "Local phone execution & fallback")
+                Triple("gemini", "Gemini 3.5 Flash-Lite", "gemini-3.5-flash-lite · Default Hub")
             )
             AlertDialog(
                 onDismissRequest = { showModelPickerDialog = false },
@@ -1725,11 +1714,6 @@ fun BroApp() {
                                     onClick = { providerMode = "LOCAL_PC" },
                                     label = { Text("💻 PC", fontSize = 10.sp) }
                                 )
-                                FilterChip(
-                                    selected = providerMode == "ON_DEVICE",
-                                    onClick = { providerMode = "ON_DEVICE" },
-                                    label = { Text("📱 On-Device", fontSize = 10.sp) }
-                                )
                             }
                             Spacer(modifier = Modifier.height(10.dp))
 
@@ -1761,8 +1745,7 @@ fun BroApp() {
                                     listOf(
                                         "deepseek" to "DeepSeek",
                                         "nvidia" to "NVIDIA NIM",
-                                        "gemini" to "Gemini",
-                                        "on_device" to "On-Device"
+                                        "gemini" to "Gemini"
                                     ).forEach { (id, label) ->
                                         FilterChip(
                                             selected = activeLlmProvider == id,

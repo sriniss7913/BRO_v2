@@ -119,6 +119,14 @@ fun ChatScreen(
         refreshSessionsAndBrain()
     }
 
+    LaunchedEffect(wsConnected) {
+        if (wsConnected) refreshSessionsAndBrain()
+    }
+
+    LaunchedEffect(drawerState.isOpen) {
+        if (drawerState.isOpen) refreshSessionsAndBrain()
+    }
+
         LaunchedEffect(brainTick) {
         if (brainTick > 0) {
             brainSync.syncFromPi()

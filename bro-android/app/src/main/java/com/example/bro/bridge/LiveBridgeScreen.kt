@@ -174,8 +174,8 @@ fun LiveBridgeScreen(
     var routeMode by remember { mutableStateOf(config.routeMode) }
     var ttsLocale by remember { mutableStateOf(config.ttsLocale) }
     var liveConvEnabled by remember { mutableStateOf(config.liveConversationLoop) }
-    var vadModeEnabled by remember { mutableStateOf(config.vadTestMode) }
-    var whisperModeEnabled by remember { mutableStateOf(config.whisperMode) }
+    var vadModeEnabled by remember { mutableStateOf(false) }
+    var whisperModeEnabled by remember { mutableStateOf(false) }
     var geminiLiveEnabled by remember { mutableStateOf(false) }
     var liveSessionActive by remember { mutableStateOf(false) }
     var piStatus by remember { mutableStateOf(NodeStatus.UNKNOWN) }
@@ -189,7 +189,7 @@ fun LiveBridgeScreen(
     var activeElapsedSec by remember { mutableStateOf(0) }
     var activeTaskSteps by remember { mutableStateOf<List<RemoteAgentRouter.TaskStepUi>>(emptyList()) }
     var activeTaskTarget by remember { mutableStateOf("pi_bro") }
-    var attachedFile by remember { mutableStateOf<AttachedFileUi?>(null) }
+    val attachedFiles = remember { mutableStateListOf<AttachedFileUi>() }
     var pendingPhotoPrompt by remember { mutableStateOf<String?>(null) }
     var pendingAdbFallback by remember { mutableStateOf<String?>(null) }
     var showPiSshDialog by remember { mutableStateOf(false) }
@@ -288,13 +288,31 @@ fun LiveBridgeScreen(
         refreshHealthAndContext()
     }
 
+    DisposableEffect(broLiveEnabled) {
+        val win = (context as? android.app.Activity)?.window
+        if (broLiveEnabled) {
+            win?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            win?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            win?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     DisposableEffect(lifecycleOwner) {
         val obs = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) {
-                if (broLiveEnabled) {
-            BroLiveService.stop(context)
-        }
-        liveSessionActive = false
+            if (event == Lifecycle.Event.ON_RESUME) {
+                scope.launch {
+                    val local = syncRepo.loadLocalTurns(config.sessionId, limit = 60)
+                    for (ent in local) {
+                        if (turns.none { it.turnId == ent.turnId }) {
+                            turns.add(ent)
+                        }
+                    }
+                }
+            } else if (event == Lifecycle.Event.ON_PAUSE) {
+                liveSessionActive = false
                 if (geminiLiveEnabled) {
                     geminiLiveClient.stop()
                     geminiLiveEnabled = false
@@ -635,9 +653,10 @@ fun LiveBridgeScreen(
             return
         }
 
-        val pendingFile = attachedFile
-        if (pendingFile != null) {
-            attachedFile = null
+        wsClient?.clearSteps()
+        val pendingFiles = attachedFiles.toList()
+        if (pendingFiles.isNotEmpty()) {
+            attachedFiles.clear()
             isBusy = true
             activeJob = scope.launch {
                 try {
@@ -651,43 +670,58 @@ fun LiveBridgeScreen(
                         val sendToPi = low.contains("pi") || low.contains("both") || routeMode == BridgeRouteMode.ROUTE_PI || routeMode == BridgeRouteMode.ROUTE_MULTI
 
                         val outcomes = mutableListOf<String>()
-                        if (sendToPc) {
-                            val r = router.uploadFile(pendingFile.name, pendingFile.bytes, config.pcUrl, action = action, targetLabel = "PC")
-                            outcomes.add(if (r.ok) "PC: ${r.path}${if (r.shown) " (opened on monitor)" else ""}" else "PC error: ${r.error}")
+                        for (pf in pendingFiles) {
+                            if (sendToPc) {
+                                val r = router.uploadFile(pf.name, pf.bytes, config.pcUrl, action = action, targetLabel = "PC")
+                                outcomes.add(if (r.ok) "${pf.name} -> PC: ${r.path}${if (r.shown) " (opened)" else ""}" else "${pf.name} PC error: ${r.error}")
+                            }
+                            if (sendToPi) {
+                                val r = router.uploadFile(pf.name, pf.bytes, config.piUrl, action = "save", targetLabel = "Pi")
+                                outcomes.add(if (r.ok) "${pf.name} -> Pi: ${r.path}" else "${pf.name} Pi error: ${r.error}")
+                            }
                         }
-                        if (sendToPi) {
-                            val r = router.uploadFile(pendingFile.name, pendingFile.bytes, config.piUrl, action = "save", targetLabel = "Pi")
-                            outcomes.add(if (r.ok) "Pi: ${r.path}" else "Pi error: ${r.error}")
-                        }
-                        val summary = "File `${pendingFile.name}` -> " + outcomes.joinToString(" | ")
+                        val namesLabel = pendingFiles.joinToString(", ") { it.name }
+                        val summary = "Files (`$namesLabel`) -> " + outcomes.joinToString(" | ")
                         val tId = UUID.randomUUID().toString()
-                        turns.add(syncRepo.recordTurn(tId, config.sessionId, "phone_s24", "multi", "user", "[Attached ${pendingFile.name}] $text", 0))
+                        turns.add(syncRepo.recordTurn(tId, config.sessionId, "phone_s24", "multi", "user", "[Attached $namesLabel] $text", 0))
                         turns.add(syncRepo.recordTurn("$tId-reply", config.sessionId, "bridge", "phone_s24", "assistant", summary, 0))
                         syncRepo.flushPendingTurns(config.sessionId)
                         statusBanner = summary
-                        speech.speak(if (showOnMonitor) "File opened on PC monitor" else "File copied successfully")
+                        speech.speak(if (showOnMonitor) "Opened on PC monitor" else "Files copied successfully")
                     } else {
                         val tId = UUID.randomUUID().toString()
-                        val prompt = text.ifBlank { "Analyze and summarize the attached file." }
-                        turns.add(syncRepo.recordTurn(tId, config.sessionId, "phone_s24", "pi_bro", "user", "[Attached ${pendingFile.name}] $prompt", 0))
-                        statusBanner = "Uploading ${pendingFile.name} to B.R.O..."
-                        val up = router.uploadAttachment(pendingFile.name, pendingFile.bytes, pendingFile.mimeType)
-                        val isImage = pendingFile.mimeType.startsWith("image/") ||
-                            Regex("""\.(png|jpe?g|webp|gif)$""", RegexOption.IGNORE_CASE).containsMatchIn(pendingFile.name)
-                        val res = if (up.ok && up.attachmentId.isNotBlank()) {
-                            statusBanner = "Analyzing ${pendingFile.name}..."
-                            router.sendChat(prompt, tId, config.sessionId, routeMode, attachmentIds = listOf(up.attachmentId))
-                        } else if (isImage && phoneDirectAgent != null && config.deepSeekApiKey.isNotBlank()) {
+                        val namesLabel = pendingFiles.joinToString(", ") { it.name }
+                        val prompt = text.ifBlank { "Analyze and summarize the attached file(s)." }
+                        turns.add(syncRepo.recordTurn(tId, config.sessionId, "phone_s24", "pi_bro", "user", "[Attached $namesLabel] $prompt", 0))
+                        statusBanner = "Uploading ${pendingFiles.size} file(s) to B.R.O..."
+                        val uploadedIds = mutableListOf<String>()
+                        var lastUploadErr: String? = null
+                        for (pf in pendingFiles) {
+                            val up = router.uploadAttachment(pf.name, pf.bytes, pf.mimeType)
+                            if (up.ok && up.attachmentId.isNotBlank()) {
+                                uploadedIds.add(up.attachmentId)
+                            } else {
+                                lastUploadErr = up.error ?: "Upload failed for ${pf.name}"
+                            }
+                        }
+                        val firstImg = pendingFiles.firstOrNull {
+                            it.mimeType.startsWith("image/") ||
+                                Regex("""\.(png|jpe?g|webp|gif)$""", RegexOption.IGNORE_CASE).containsMatchIn(it.name)
+                        }
+                        val res = if (uploadedIds.isNotEmpty()) {
+                            statusBanner = "Analyzing ${uploadedIds.size} attachment(s)..."
+                            router.sendChat(prompt, tId, config.sessionId, routeMode, attachmentIds = uploadedIds)
+                        } else if (firstImg != null && phoneDirectAgent != null && config.deepSeekApiKey.isNotBlank()) {
                             statusBanner = "Pi unreachable — analyzing image via DeepSeek offline..."
                             phoneDirectAgent.runDeepSeekOffline(
                                 prompt = prompt,
                                 sessionId = config.sessionId,
                                 apiKey = config.deepSeekApiKey,
-                                imageBytes = pendingFile.bytes,
-                                imageMime = pendingFile.mimeType
+                                imageBytes = firstImg.bytes,
+                                imageMime = firstImg.mimeType
                             )
                         } else {
-                            RouteChatResult(ok = false, reply = "", targetAgent = "pi_bro", error = up.error ?: "Attachment upload failed")
+                            RouteChatResult(ok = false, reply = "", targetAgent = "pi_bro", error = lastUploadErr ?: "Attachment upload failed")
                         }
                         val replyTxt = if (res.ok) res.reply else "Error: ${res.error ?: "Failed to analyze attachment"}"
                         turns.add(syncRepo.recordTurn("$tId-reply", config.sessionId, res.targetAgent, "phone_s24", "assistant", replyTxt, 0))
@@ -1036,25 +1070,29 @@ fun LiveBridgeScreen(
     }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            runCatching {
-                var displayName = "attachment.bin"
-                context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0 && cursor.moveToFirst()) {
-                        displayName = cursor.getString(idx) ?: displayName
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            var added = 0
+            for (uri in uris) {
+                runCatching {
+                    var displayName = "attachment.bin"
+                    context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                        val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0 && cursor.moveToFirst()) {
+                            displayName = cursor.getString(idx) ?: displayName
+                        }
+                    }
+                    val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        attachedFiles.add(AttachedFileUi(displayName, bytes, mime))
+                        added++
                     }
                 }
-                val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
-                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                if (bytes != null && bytes.isNotEmpty()) {
-                    attachedFile = AttachedFileUi(displayName, bytes, mime)
-                    statusBanner = "Attached $displayName (${(bytes.size / 1024).coerceAtLeast(1)} KB)"
-                }
-            }.onFailure {
-                statusBanner = "Failed to read selected file: ${it.message}"
+            }
+            if (added > 0) {
+                statusBanner = "Attached $added file(s) (${attachedFiles.size} total)"
             }
         }
     }
@@ -1071,8 +1109,8 @@ fun LiveBridgeScreen(
             runCatching {
                 val bytes = f.readBytes()
                 if (bytes.isNotEmpty()) {
-                    attachedFile = AttachedFileUi(f.name, bytes, "image/jpeg")
-                    statusBanner = "Captured ${f.name} (${(bytes.size / 1024).coerceAtLeast(1)} KB)"
+                    attachedFiles.add(AttachedFileUi(f.name, bytes, "image/jpeg"))
+                    statusBanner = "Captured ${f.name} (${attachedFiles.size} attached)"
                 }
             }.onFailure {
                 statusBanner = "Failed to read captured photo: ${it.message}"
@@ -1097,7 +1135,7 @@ fun LiveBridgeScreen(
                 val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
                 val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 if (bytes != null && bytes.isNotEmpty()) {
-                    attachedFile = AttachedFileUi(displayName, bytes, mime)
+                    attachedFiles.add(AttachedFileUi(displayName, bytes, mime))
                     statusBanner = "Shared $displayName (${(bytes.size / 1024).coerceAtLeast(1)} KB)"
                 }
             }
@@ -1108,17 +1146,7 @@ fun LiveBridgeScreen(
         SharedAttachmentBus.pendingShare.value = null
     }
 
-    LaunchedEffect(Unit) {
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            whisperClient.ensureModelLoaded()
-        }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            whisperClient.release()
-        }
-    }
+    // Whisper ggml-tiny.bin removed (stale on-device STT)
 
     fun startOfflineOrSystemStt() {
         whisperClient.silenceCutoffMs = config.speechSilenceCutoffMs
@@ -1291,61 +1319,6 @@ fun LiveBridgeScreen(
                             if (!liveConvEnabled && !vadModeEnabled) liveSessionActive = false
                         },
                         label = { Text("Live Conv", fontSize = 11.sp) }
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    FilterChip(
-                        selected = whisperModeEnabled,
-                        onClick = {
-                            whisperModeEnabled = !whisperModeEnabled
-                            config.whisperMode = whisperModeEnabled
-                            if (whisperModeEnabled) {
-                                vadModeEnabled = false
-                                config.vadTestMode = false
-                                if (geminiLiveEnabled) exitGeminiLiveMode(speakConfirm = false)
-                                if (broLiveEnabled) exitBroLiveMode(speakConfirm = false)
-                                speech.stopVadLoop()
-                            }
-                            if (broLiveEnabled) {
-            BroLiveService.stop(context)
-        }
-        liveSessionActive = false
-                            whisperClient.stopListening()
-                            speech.cancelListening()
-                        },
-                        label = { Text("Whisper", fontSize = 11.sp) }
-                    )
-                    if (whisperModeEnabled) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        val isTa = ttsLocale.startsWith("ta", ignoreCase = true)
-                        FilterChip(
-                            selected = true,
-                            onClick = {
-                                val nextLocale = if (isTa) "en-IN" else "ta-IN"
-                                ttsLocale = nextLocale
-                                config.ttsLocale = nextLocale
-                                speech.applyLocale(nextLocale)
-                            },
-                            label = { Text(if (isTa) "Lang: TA" else "Lang: EN", fontSize = 11.sp) }
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    FilterChip(
-                        selected = vadModeEnabled,
-                        onClick = {
-                            vadModeEnabled = !vadModeEnabled
-                            config.vadTestMode = vadModeEnabled
-                            if (vadModeEnabled) {
-                                whisperModeEnabled = false
-                                config.whisperMode = false
-                            }
-                            if (broLiveEnabled) {
-            BroLiveService.stop(context)
-        }
-        liveSessionActive = false
-                            speech.stopVadLoop()
-                            speech.cancelListening()
-                        },
-                        label = { Text("VAD", fontSize = 11.sp) }
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     FilterChip(
@@ -1575,9 +1548,9 @@ fun LiveBridgeScreen(
             val hasApprovalStep = wsLiveSteps.any { it.status == "awaiting_approval" }
             if (isBusy || phoneTaskRunning || hasApprovalStep) {
                 item(key = "__gemini_thinking__") {
-                    var detailsExpanded by remember { mutableStateOf(false) }
-                    LaunchedEffect(hasApprovalStep) {
-                        if (hasApprovalStep) detailsExpanded = true
+                    var detailsExpanded by remember { mutableStateOf(true) }
+                    LaunchedEffect(hasApprovalStep, wsLiveSteps.size) {
+                        if (hasApprovalStep || wsLiveSteps.isNotEmpty()) detailsExpanded = true
                     }
                     val pulse = rememberInfiniteTransition(label = "bro_thinking")
                     val alpha by pulse.animateFloat(
@@ -1613,15 +1586,16 @@ fun LiveBridgeScreen(
                         for (item in raw) {
                             byTitle[item.first] = item
                         }
-                        byTitle.values.toList().takeLast(6)
+                        byTitle.values.toList().takeLast(10)
                     }
                     val headerLabel = remember(statusBanner, activeTaskTarget, wsLiveSteps) {
+                        val latestStep = wsLiveSteps.lastOrNull()
                         val raw = statusBanner.orEmpty().trim()
                         when {
+                            latestStep != null -> latestStep.title + (if (latestStep.detail.isNotBlank()) " · ${latestStep.detail}" else "")
                             raw.isNotBlank() -> raw
-                            wsLiveSteps.isNotEmpty() -> wsLiveSteps.last().title
                             activeTaskTarget == "pc_worker" -> "Executing on PC..."
-                            else -> "Executing on Pi..."
+                            else -> "Thinking..."
                         }
                     }
                     Surface(
@@ -1788,25 +1762,33 @@ fun LiveBridgeScreen(
                     }
                 }
 
-                if (attachedFile != null) {
-                    Row(
+                if (attachedFiles.isNotEmpty()) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(bottom = 6.dp)
-                            .background(Color(0xFF152038), RoundedCornerShape(12.dp))
-                            .border(0.5.dp, JarvisCyan, RoundedCornerShape(12.dp))
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "📎 ${attachedFile!!.name} (${(attachedFile!!.bytes.size / 1024).coerceAtLeast(1)} KB)",
-                            color = JarvisCyan,
-                            fontSize = 11.sp,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(onClick = { attachedFile = null }, modifier = Modifier.size(24.dp)) {
-                            Icon(Icons.Filled.Close, contentDescription = "Remove attachment", tint = JarvisRed, modifier = Modifier.size(15.dp))
+                        attachedFiles.forEachIndexed { idx, af ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF152038), RoundedCornerShape(12.dp))
+                                    .border(0.5.dp, JarvisCyan, RoundedCornerShape(12.dp))
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "📎 ${af.name} (${(af.bytes.size / 1024).coerceAtLeast(1)} KB)",
+                                    color = JarvisCyan,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(onClick = { attachedFiles.removeAt(idx) }, modifier = Modifier.size(24.dp)) {
+                                    Icon(Icons.Filled.Close, contentDescription = "Remove attachment", tint = JarvisRed, modifier = Modifier.size(15.dp))
+                                }
+                            }
                         }
                     }
                 }
@@ -2001,7 +1983,7 @@ fun LiveBridgeScreen(
                                         )
                                     }
                                 }
-                            } else if (inputBox.isNotBlank() || attachedFile != null) {
+                            } else if (inputBox.isNotBlank() || attachedFiles.isNotEmpty()) {
                                 Spacer(modifier = Modifier.width(4.dp))
                                 IconButton(
                                     onClick = {
