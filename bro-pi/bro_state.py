@@ -257,6 +257,38 @@ class BroStateDB:
                     raw_json TEXT NOT NULL DEFAULT '{}',
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS batch_jobs (
+                    batch_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL DEFAULT 'default',
+                    title TEXT NOT NULL,
+                    goal TEXT NOT NULL DEFAULT '',
+                    verify_cmd TEXT NOT NULL DEFAULT '',
+                    workdir TEXT NOT NULL DEFAULT '',
+                    device TEXT NOT NULL DEFAULT 'pi',
+                    status TEXT NOT NULL DEFAULT 'running',
+                    total_items INTEGER NOT NULL DEFAULT 0,
+                    done_items INTEGER NOT NULL DEFAULT 0,
+                    failed_items INTEGER NOT NULL DEFAULT 0,
+                    pid INTEGER NOT NULL DEFAULT 0,
+                    log_path TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS batch_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    verify_cmd TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    output_tail TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_batch_items_batch_seq ON batch_items(batch_id, seq);
                 """
             )
             for col_sql in (
@@ -1845,6 +1877,154 @@ class BroStateDB:
         sql = f"SELECT id, app, sender, conversation_title, is_group, message_preview, received_epoch, received_at_ist, source FROM chat_journal WHERE {' AND '.join(clauses)} ORDER BY received_epoch DESC LIMIT ?"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def create_batch_job(
+        self,
+        batch_id: str,
+        session_id: str,
+        title: str,
+        goal: str,
+        items: list[dict[str, Any]],
+        verify_cmd: str = "",
+        workdir: str = "",
+        device: str = "pi",
+        log_path: str = "",
+    ) -> dict[str, Any]:
+        """Persist a multi-item batch job and its ordered items for background execution."""
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO batch_jobs (
+                    batch_id, session_id, title, goal, verify_cmd, workdir, device,
+                    status, total_items, done_items, failed_items, pid, log_path, summary,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 0, 0, ?, '', ?, ?)
+                """,
+                (
+                    batch_id,
+                    (session_id or "default").strip() or "default",
+                    title[:300],
+                    goal[:2000],
+                    verify_cmd[:1000],
+                    workdir[:500],
+                    (device or "pi")[:40],
+                    len(items),
+                    log_path[:500],
+                    now,
+                    now,
+                ),
+            )
+            for idx, item in enumerate(items, 1):
+                it_title = str(item.get("title") or f"Item {idx}").strip()[:300]
+                it_cmd = str(item.get("command") or "").strip()
+                it_vcmd = str(item.get("verify_cmd") or "").strip()[:1000]
+                self._conn.execute(
+                    """
+                    INSERT INTO batch_items (
+                        batch_id, seq, title, command, verify_cmd, status, attempts, output_tail, error, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'pending', 0, '', '', ?)
+                    """,
+                    (batch_id, idx, it_title, it_cmd, it_vcmd, now),
+                )
+            self._conn.commit()
+        return self.get_batch_job(batch_id) or {"batch_id": batch_id, "status": "running", "total_items": len(items)}
+
+    def set_batch_job_pid(self, batch_id: str, pid: int) -> None:
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE batch_jobs SET pid = ?, updated_at = ? WHERE batch_id = ?",
+                (int(pid), now, batch_id),
+            )
+            self._conn.commit()
+
+    def update_batch_item(
+        self,
+        item_id: int,
+        status: str,
+        attempts: int,
+        output_tail: str = "",
+        error: str = "",
+    ) -> None:
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE batch_items
+                SET status = ?, attempts = ?, output_tail = ?, error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, int(attempts), (output_tail or "")[-4000:], (error or "")[:1000], now, int(item_id)),
+            )
+            self._conn.commit()
+
+    def refresh_batch_job_counts(self, batch_id: str) -> dict[str, int]:
+        now = _utc_now()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done_cnt,
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS fail_cnt
+                FROM batch_items WHERE batch_id = ?
+                """,
+                (batch_id,),
+            ).fetchone()
+            total = int((row["total"] if row else 0) or 0)
+            done_cnt = int((row["done_cnt"] if row else 0) or 0)
+            fail_cnt = int((row["fail_cnt"] if row else 0) or 0)
+            self._conn.execute(
+                """
+                UPDATE batch_jobs
+                SET total_items = ?, done_items = ?, failed_items = ?, updated_at = ?
+                WHERE batch_id = ?
+                """,
+                (total, done_cnt, fail_cnt, now, batch_id),
+            )
+            self._conn.commit()
+        return {"total": total, "done": done_cnt, "failed": fail_cnt}
+
+    def finish_batch_job(self, batch_id: str, status: str, summary: str = "") -> None:
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE batch_jobs SET status = ?, summary = ?, updated_at = ? WHERE batch_id = ?",
+                (status, (summary or "")[:4000], now, batch_id),
+            )
+            self._conn.commit()
+
+    def stop_batch_job(self, batch_id: str) -> dict[str, Any] | None:
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE batch_jobs SET status = 'stopped', updated_at = ? WHERE batch_id = ? AND status = 'running'",
+                (now, batch_id),
+            )
+            self._conn.commit()
+        return self.get_batch_job(batch_id)
+
+    def get_batch_job(self, batch_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._conn.execute("SELECT * FROM batch_jobs WHERE batch_id = ?", (batch_id,)).fetchone()
+            if not job:
+                return None
+            items = self._conn.execute(
+                "SELECT id, seq, title, command, verify_cmd, status, attempts, output_tail, error, updated_at FROM batch_items WHERE batch_id = ? ORDER BY seq ASC",
+                (batch_id,),
+            ).fetchall()
+        out = dict(job)
+        out["items"] = [dict(i) for i in items]
+        return out
+
+    def list_batch_jobs(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT batch_id, session_id, title, status, total_items, done_items, failed_items, pid, log_path, created_at, updated_at FROM batch_jobs ORDER BY created_at DESC LIMIT ?",
+                (max(1, min(int(limit), 30)),),
+            ).fetchall()
         return [dict(r) for r in rows]
 
 

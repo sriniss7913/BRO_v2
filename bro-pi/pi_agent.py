@@ -2682,6 +2682,59 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
             )
         return {"ok": True, "memories_merged": len(req.memories), "usage_merged": len(req.usage)}
 
+    @app.post("/internal/batch_notify")
+    async def internal_batch_notify(request: Request) -> dict[str, Any]:
+        client_host = (request.client.host if request.client else "") or ""
+        if client_host not in ("127.0.0.1", "::1", "localhost"):
+            raise HTTPException(status_code=403, detail="Localhost only")
+        body = await request.json()
+        batch_id = str(body.get("batch_id") or "")
+        sid = str(body.get("session_id") or "default")
+        title = str(body.get("title") or batch_id or "Batch Job")
+        ok = bool(body.get("ok", True))
+        summary = str(body.get("summary") or f"Batch job {title} finished.")
+        try:
+            agent.bro_db.add_message(
+                sid,
+                "assistant",
+                summary,
+                turn_id=batch_id or None,
+                source_agent="pi_bro",
+                target_agent="phone_s24",
+            )
+        except Exception as exc:
+            logger.warning("batch_notify add_message failed: %s", exc)
+        await agent.ws_hub.emit_step(
+            "phone",
+            sid,
+            batch_id or "batch",
+            "completed" if ok else "error",
+            f"Batch {'done' if ok else 'finished with errors'}: {title[:60]}",
+            summary[:160],
+        )
+        await agent.ws_hub.send_to(
+            "phone",
+            {
+                "type": "watch_job_alert",
+                "job_id": batch_id,
+                "session_id": sid,
+                "title": f"Batch Job {'Completed' if ok else 'Needs Attention'}",
+                "message": summary[:300],
+                "speak": True,
+            },
+        )
+        await agent.ws_hub.send_to(
+            "phone",
+            {
+                "type": "chat_result",
+                "turn_id": batch_id,
+                "session_id": sid,
+                "ok": ok,
+                "reply": summary,
+            },
+        )
+        return {"ok": True, "batch_id": batch_id}
+
     @app.websocket("/live/ws")
     async def live_ws(
         websocket: WebSocket,
