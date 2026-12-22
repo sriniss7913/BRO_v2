@@ -7,8 +7,8 @@ triggers:
   - tool_execution_error
 ---
 # Auto Failure Playbook: phone_action
-- Error code: `tool_execution_error` (seen 1x, last 2026-12-19 13:45:21 IST)
-- Error: All N phone UI tiers failed. TierN=xml_blocked:low_nodes(N); TierN=None; TierN=vision_max_steps_exhausted
-- Failing args sample: `{"action": "accessibility_app_control", "goal": "In the currently open Gmail conversation from Sahana, long-press on the email body text to bring up the text selection menu, then tap \"Select all\" and then tap \"Copy\" `
+- Error code: `tool_execution_error` (seen 9x, last 2026-12-21 20:38:56 IST)
+- Error: All N phone UI tiers failed. TierN=ADB_UNAVAILABLE; TierN=None; TierN=ADB_UNAVAILABLE
+- Failing args sample: `{"action": "accessibility_app_control", "goal": "Open Android Settings > Developer options > Wireless debugging, and report whether Wireless debugging is ON or OFF and the IP address + port shown (e.g. 100.78.190.60:XXXX`
 - Hint: Verify screen is unlocked and target app is reachable.
-- Working fix: `{"action": "accessibility_app_control", "goal": "Open Gmail app (com.google.android.gm) and open the latest email from Sahana. Read subject and body."}`
+- Working fix: `{"action": "read_notifications", "goal": "Read the most recent notifications on the phone (last 2 days) to see recent WhatsApp/SMS/call notifications."}`

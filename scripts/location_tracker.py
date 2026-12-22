@@ -20,7 +20,19 @@ def _detect_serial():
                 return parts[0]
     except Exception:
         pass
-    return "100.78.190.60:5555"
+    env2 = os.getenv("PHONE_ADB_TARGET", "").strip()
+    if env2:
+        return env2
+    try:
+        import sys as _sys
+        _sys.path.insert(0, "/home/tony/bro-pi")
+        import phone_adb_discover
+        ep = phone_adb_discover.discover("100.78.190.60")
+        if ep:
+            return ep
+    except Exception:
+        pass
+    return "100.78.190.60:34695"
 
 SERIAL = _detect_serial()
 WAIT_FIX = 15   # seconds to wait for a fresh GPS/network fix

@@ -16,24 +16,59 @@ from typing import Any
 from deepseek_client import DeepSeekClient, build_user_multimodal_content
 
 logger = logging.getLogger(__name__)
-DEFAULT_ADB_TARGET = "100.78.190.60:5555"
+import os as _os
+
+DEFAULT_ADB_TARGET = (_os.getenv("PHONE_ADB_TARGET", "").strip() or "100.78.190.60:34695")
 
 
-def ensure_adb_connected(target: str = DEFAULT_ADB_TARGET, timeout: int = 5) -> tuple[bool, str]:
-    """Check `adb devices` and run `adb connect` if missing/offline. Returns (ok, error_code)."""
+def get_adb_target() -> str:
+    """Current phone ADB endpoint: env PHONE_ADB_TARGET (re-read) or module default."""
+    return (_os.getenv("PHONE_ADB_TARGET", "").strip() or DEFAULT_ADB_TARGET).strip()
+
+
+def _auto_discover_target() -> str | None:
+    """Scan the phone's Tailscale/LAN IP for the wireless-debugging port and update env."""
+    global DEFAULT_ADB_TARGET
+    try:
+        import phone_adb_discover
+        host = get_adb_target().split(":")[0]
+        ep = phone_adb_discover.discover(host)
+        if ep:
+            _os.environ["PHONE_ADB_TARGET"] = ep
+            DEFAULT_ADB_TARGET = ep
+            logger.warning("[ADB] auto-discovered new target: %s", ep)
+            return ep
+    except Exception as exc:
+        logger.warning("[ADB] auto-discover failed: %s", exc)
+    return None
+
+
+def _is_device_online(target: str, timeout: int = 5) -> bool:
     try:
         proc = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=timeout)
-        out = proc.stdout or ""
-        for line in out.splitlines():
-            if target in line and "\tdevice" in line:
-                return True, ""
+        return any(target in ln and "\tdevice" in ln for ln in (proc.stdout or "").splitlines())
+    except Exception:
+        return False
+
+
+def ensure_adb_connected(target: str | None = None, timeout: int = 5) -> tuple[bool, str]:
+    """Check `adb devices` and run `adb connect` if missing/offline.
+    If the saved port is stale, auto-discover the phone's wireless-debugging port."""
+    target = target or get_adb_target()
+    try:
+        if _is_device_online(target, timeout):
+            return True, ""
         cproc = subprocess.run(["adb", "connect", target], capture_output=True, text=True, timeout=timeout)
         cout = ((cproc.stdout or "") + " " + (cproc.stderr or "")).strip()
         if "unauthorized" in cout.lower():
             return False, "ADB_UNAVAILABLE"
-        chk = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=timeout)
-        for line in (chk.stdout or "").splitlines():
-            if target in line and "\tdevice" in line:
+        if _is_device_online(target, timeout):
+            return True, ""
+        # stale port -> auto-discover
+        ep = _auto_discover_target()
+        if ep and ep != target:
+            subprocess.run(["adb", "connect", ep], capture_output=True, text=True, timeout=timeout)
+            if _is_device_online(ep, timeout):
                 return True, ""
         return False, "ADB_UNAVAILABLE"
     except Exception as exc:
@@ -41,7 +76,8 @@ def ensure_adb_connected(target: str = DEFAULT_ADB_TARGET, timeout: int = 5) -> 
         return False, "ADB_UNAVAILABLE"
 
 
-def _adb_shell(cmd: str, target: str = DEFAULT_ADB_TARGET, timeout: int = 10) -> tuple[int, str]:
+def _adb_shell(cmd: str, target: str | None = None, timeout: int = 10) -> tuple[int, str]:
+    target = target or get_adb_target()
     proc = subprocess.run(
         ["adb", "-s", target, "shell", cmd],
         capture_output=True,
@@ -52,7 +88,8 @@ def _adb_shell(cmd: str, target: str = DEFAULT_ADB_TARGET, timeout: int = 10) ->
     return proc.returncode, out
 
 
-def adb_launch_app(package_or_name: str, target: str = DEFAULT_ADB_TARGET) -> tuple[bool, str]:
+def adb_launch_app(package_or_name: str, target: str | None = None) -> tuple[bool, str]:
+    target = target or get_adb_target()
     q = (package_or_name or "").strip()
     if not q:
         return False, "empty package_or_name"
@@ -68,13 +105,15 @@ def adb_launch_app(package_or_name: str, target: str = DEFAULT_ADB_TARGET) -> tu
     return rc == 0 and "monkey aborted" not in out.lower(), f"pkg={pkg}: {out[:160]}"
 
 
-def adb_tap(x: Any, y: Any, target: str = DEFAULT_ADB_TARGET) -> tuple[bool, str]:
+def adb_tap(x: Any, y: Any, target: str | None = None) -> tuple[bool, str]:
+    target = target or get_adb_target()
     ix, iy = int(round(float(x))), int(round(float(y)))
     rc, out = _adb_shell(f"input tap {ix} {iy}", target=target, timeout=6)
     return rc == 0, f"tap({ix},{iy}) rc={rc} {out}".strip()
 
 
-def adb_swipe(x1: Any, y1: Any, x2: Any, y2: Any, ms: Any = 300, target: str = DEFAULT_ADB_TARGET) -> tuple[bool, str]:
+def adb_swipe(x1: Any, y1: Any, x2: Any, y2: Any, ms: Any = 300, target: str | None = None) -> tuple[bool, str]:
+    target = target or get_adb_target()
     ix1, iy1 = int(round(float(x1))), int(round(float(y1)))
     ix2, iy2 = int(round(float(x2))), int(round(float(y2)))
     ims = max(50, int(round(float(ms))))
@@ -82,13 +121,15 @@ def adb_swipe(x1: Any, y1: Any, x2: Any, y2: Any, ms: Any = 300, target: str = D
     return rc == 0, f"swipe({ix1},{iy1}->{ix2},{iy2},{ims}ms) rc={rc}".strip()
 
 
-def adb_keyevent(code: Any, target: str = DEFAULT_ADB_TARGET) -> tuple[bool, str]:
+def adb_keyevent(code: Any, target: str | None = None) -> tuple[bool, str]:
+    target = target or get_adb_target()
     ic = int(round(float(code)))
     rc, out = _adb_shell(f"input keyevent {ic}", target=target, timeout=6)
     return rc == 0, f"keyevent({ic}) rc={rc}".strip()
 
 
-def adb_type(text: str, target: str = DEFAULT_ADB_TARGET) -> tuple[bool, str]:
+def adb_type(text: str, target: str | None = None) -> tuple[bool, str]:
+    target = target or get_adb_target()
     s = (text or "").strip()
     if not s:
         return False, "empty text"
@@ -106,8 +147,9 @@ def adb_type(text: str, target: str = DEFAULT_ADB_TARGET) -> tuple[bool, str]:
     return rc == 0, f"type('{s[:40]}') rc={rc} {out}".strip()
 
 
-def adb_dump_xml(target: str = DEFAULT_ADB_TARGET) -> dict[str, Any]:
+def adb_dump_xml(target: str | None = None) -> dict[str, Any]:
     """Dump UIAutomator XML to /data/local/tmp/ui_dump.xml and parse compact interactive/text nodes."""
+    target = target or get_adb_target()
     rc, dump_out = _adb_shell("uiautomator dump /data/local/tmp/ui_dump.xml", target=target, timeout=12)
     if rc != 0 or "could not get idle state" in dump_out.lower() or "error:" in dump_out.lower():
         return {"ok": False, "error": dump_out[:200] or f"uiautomator rc={rc}", "nodes": [], "count": 0}
@@ -172,10 +214,11 @@ def run_adb_xml_loop(
     goal: str,
     deepseek: DeepSeekClient,
     *,
-    target: str = DEFAULT_ADB_TARGET,
+    target: str | None = None,
     max_steps: int = 10,
 ) -> dict[str, Any]:
     """Tier 1: Autonomous Pi-side ADB + UIAutomator XML loop (up to 10 steps)."""
+    target = target or get_adb_target()
     ok, err_code = ensure_adb_connected(target=target)
     if not ok:
         return {"ok": False, "completed": False, "tier": "adb_xml", "reason": err_code, "history": []}
@@ -311,8 +354,9 @@ Rules:
     }
 
 
-def adb_screencap_jpeg_b64(target: str = DEFAULT_ADB_TARGET, max_dim: int = 1280) -> dict[str, Any]:
+def adb_screencap_jpeg_b64(target: str | None = None, max_dim: int = 1280) -> dict[str, Any]:
     """Capture phone screen via `adb exec-out screencap -p` and resize via Pillow, preserving scale ratio."""
+    target = target or get_adb_target()
     from PIL import Image
 
     try:
@@ -349,10 +393,11 @@ def run_adb_vision_loop(
     deepseek: DeepSeekClient,
     prior_context: str = "",
     *,
-    target: str = DEFAULT_ADB_TARGET,
+    target: str | None = None,
     max_steps: int = 8,
 ) -> dict[str, Any]:
     """Tier 3: Pi-side ADB Screencap + DeepSeek V4.1 Flash Vision loop (up to 8 steps)."""
+    target = target or get_adb_target()
     ok, err_code = ensure_adb_connected(target=target)
     if not ok:
         return {"ok": False, "completed": False, "tier": "adb_vision", "reason": err_code, "history": []}

@@ -13,7 +13,7 @@ class PhoneADBTools:
     """Executes ADB commands over USB or wireless ADB (Tailscale/LAN) against the user's phone."""
 
     def __init__(self, target: str | None = None, shared_dir: Path | None = None) -> None:
-        self.default_target = (target or os.getenv("PHONE_ADB_TARGET", "100.78.190.60:5555")).strip()
+        self.default_target = (target or os.getenv("PHONE_ADB_TARGET", "100.78.190.60:34695")).strip()
         self.shared_dir = shared_dir or (Path.home() / "shared")
         self.adb_bin = shutil.which("adb") or "adb"
 
@@ -91,9 +91,9 @@ class PhoneADBTools:
         src = Path(local_path)
         if not src.exists():
             return {"ok": False, "error_code": "local_file_missing", "error": f"Missing: {local_path}"}
-        serial = self._ensure_device("100.78.190.60:5555")
+        serial = self._ensure_device("100.78.190.60:34695")
         if not serial:
-            return {"ok": False, "error_code": "adb_offline", "error": "Phone ADB unreachable (100.78.190.60:5555)"}
+            return {"ok": False, "error_code": "adb_offline", "error": "Phone ADB unreachable (100.78.190.60:34695)"}
         fname = (filename or src.name).strip()
         remote_dir = "/sdcard/Download/BRO"
         remote_path = f"{remote_dir}/{fname}"

@@ -7,8 +7,8 @@ triggers:
   - pi_command_failed
 ---
 # Auto Failure Playbook: run_pi_command
-- Error code: `pi_command_failed` (seen 1x, last 2026-12-21 16:47:37 IST)
-- Error: {'command': 'cd /home/tony/bro-pi && pythonN - << \'EOF\'\nimport os,httpx\nfrom dotenv import load_dotenv\nload_dotenv()\nk=os.getenv("GEMI
-- Failing args sample: `{"command": "cd /home/tony/bro-pi && python3 - << 'EOF'\nimport os,httpx\nfrom dotenv import load_dotenv\nload_dotenv()\nk=os.getenv(\"GEMINI_API_KEY\",\"\")\nprint(\"key len\",len(k), k[:6])\ntry:\n    r=httpx.get(\"htt`
+- Error code: `pi_command_failed` (seen 1x, last 2026-12-22 16:34:24 IST)
+- Error: {'command': 'cd /home/tony/Karishya-CRM && grep -n "formatAIEngineBadge\\|formatSalaryRange\\|FileText\\|ArrowRight" frontend/src/app/dashbo
+- Failing args sample: `{"command": "cd /home/tony/Karishya-CRM && grep -n \"formatAIEngineBadge\\|formatSalaryRange\\|FileText\\|ArrowRight\" frontend/src/app/dashboard/jobs/create/page.tsx; echo \"=== tsconfig ===\"; grep -n \"noUnused\" fron`
 - Hint: n/a
-- Working fix: `{"command": "cd /home/tony/bro-pi && python3 - << 'EOF'\nimport os,httpx\nk=\"\"\nfor line in open(\".env\"):\n    if line.startswith(\"GEMINI_API_KEY=\"):\n        k=line.split(\"=\",1)[1].strip()\nprint(\"key len\",len`
+- Working fix: `{"command": "cd /home/tony/Karishya-CRM && sed -n '270,332p' frontend/src/app/dashboard/jobs/create/page.tsx; echo \"-----\"; sed -n '455,500p' frontend/src/app/dashboard/jobs/create/page.tsx"}`

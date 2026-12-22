@@ -69,6 +69,7 @@ class PiScheduler:
         on_morning_briefing: Callable[[], Coroutine[Any, Any, Any]] | None = None,
         on_whatsapp_digest: Callable[[], Coroutine[Any, Any, Any]] | None = None,
         on_weekly_review: Callable[[], Coroutine[Any, Any, Any]] | None = None,
+        on_evening_wrap: Callable[[], Coroutine[Any, Any, Any]] | None = None,
     ) -> None:
         self.config = config
         self.state = state
@@ -80,6 +81,7 @@ class PiScheduler:
         self.on_morning_briefing = on_morning_briefing
         self.on_whatsapp_digest = on_whatsapp_digest
         self.on_weekly_review = on_weekly_review
+        self.on_evening_wrap = on_evening_wrap
         self.scheduler = AsyncIOScheduler()
         self._observer: Observer | None = None
         self._watches: dict[str, Any] = {}
@@ -147,6 +149,13 @@ class PiScheduler:
                 id="__bro_weekly_review__",
                 replace_existing=True,
             )
+        if self.on_evening_wrap is not None:
+            self.scheduler.add_job(
+                self._run_evening_wrap,
+                trigger=CronTrigger(hour=20, minute=30, timezone="Asia/Kolkata"),
+                id="__bro_evening_wrap__",
+                replace_existing=True,
+            )
 
     async def _run_plan_check(self) -> None:
         if self.on_plan_check is not None:
@@ -196,6 +205,13 @@ class PiScheduler:
                 await self.on_weekly_review()
             except Exception as exc:
                 logger.warning("Weekly review failed: %s", exc)
+
+    async def _run_evening_wrap(self) -> None:
+        if self.on_evening_wrap is not None:
+            try:
+                await self.on_evening_wrap()
+            except Exception as exc:
+                logger.warning("Evening wrap failed: %s", exc)
 
     def shutdown(self) -> None:
         if self.scheduler.running:

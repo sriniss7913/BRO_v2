@@ -114,3 +114,25 @@
   - SMS ingest (notification listener package filter + ADB `content://sms/inbox` backfill) — needs PC online for APK rebuild / ADB wireless.
   - Gmail ingest (OAuth) — later.
   - Place entities (locality names from addresses) as first-class entities — DONE 2026-12-21: 11 place entities (West Saidapet, Mambalam, Kodambakkam, Vadapalani, Porur, Poonamallee, Ashok Nagar, Chennai, Bengaluru, Bangalore, Electronic City), 145 `place_visit` links, 154 place mentions via `link_location_places()`.
+
+## 21. PA Mode — Event Playbook + Travel/Weather + People/Commitments + PA discipline (phased)  [status: idea]
+- Problem (real): BRO is a tool, not a PA. It answers when asked but never thinks ahead about an event (conflict check, prep brief, leave-by time, weather/umbrella, post-meeting notes, follow-ups).
+- Idea: one unified "PA Mode" — every plan gets a lifecycle; phases below are interlinked and can be implemented phase-by-phase.
+- Phase 1 — Event Playbook lifecycle (core):
+  - On plan create -> auto-schedule: T-24h prep brief (who/where/docs/money/travel time), T-2h conflict + feasibility check (overlap + travel gap), T-1h "leave now" with live ETA + buffer, T+0 notes capture (2-3 questions: decision, next action, follow-up date), T+1h "how did it go?" -> save notes to memories/entities + create follow-up plan.
+  - Files: `scripts/pa_playbook.py` + PiScheduler, `plans` lifecycle hooks.
+- Phase 2 — Travel + Weather engine:
+  - Event with location -> travel time from current location (OSRM/Maps) + 15 min buffer -> auto-push "leave 1 hour early".
+  - Same push includes weather: rain prob > 40% -> "umbrella எடுத்துக்கோங்க"; AQI/heat; outstation trip mode (PNR, check-in, destination weather, return plan).
+  - Files: `scripts/pa_travel_weather.py`, web_search/weather API.
+- Phase 3 — People & Commitment memory:
+  - People card: last talked, topic, asks -> 2-line context before meeting.
+  - Commitment tracker: "நான் Friday proposal அனுப்புறேன்" detected in chat/meeting -> auto follow-up plan + chase before deadline.
+  - Files: `scripts/pa_people.py`, `entities`/`entity_mentions` (idea #20) reuse.
+- Phase 4 — PA discipline (anti-spam guardrails):
+  - Nudge budget: max 3-4 proactive pushes/day, priority rank, quiet hours 23:00-08:00.
+  - Confirm-before-create: auto-detected plans ask "சேர்க்கட்டுமா?" instead of silent insert.
+  - Evening wrap 20:30: today summary + tomorrow preview + tonight prep.
+  - Files: `scripts/pa_nudges.py`, `plans`/`reminders` integration.
+- Example (Thursday 11:00 Karishya demo): Wed 21:00 wrap -> Thu 09:00 brief -> Thu 10:15 leave-now -> Thu 12:15 notes capture -> follow-up plan.
+- Note: Srini decided (2026-12-21) to add as one combined idea; implement phase-by-phase as needed.
