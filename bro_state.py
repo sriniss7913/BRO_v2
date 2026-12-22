@@ -1489,7 +1489,7 @@ class BroStateDB:
             )
             self._conn.commit()
 
-    def get_agenda(self, day: str = "today", agenda_only: bool = True) -> dict:
+    def get_agenda(self, day: str = "today", agenda_only: bool = True, include_overdue: bool = True) -> dict:
         from datetime import datetime as _dt, timedelta as _td, timezone as _tz
         from zoneinfo import ZoneInfo as _ZI
 
@@ -1511,6 +1511,7 @@ class BroStateDB:
             rows = self._conn.execute("SELECT * FROM plans ORDER BY event_time ASC").fetchall()
 
         matched = []
+        overdue = []
         for r in rows:
             item = dict(r)
             ev_raw = (item.get("event_time") or "").strip()
@@ -1527,9 +1528,23 @@ class BroStateDB:
                 item["event_time_ist"] = dt_ist.strftime("%Y-%m-%d %H:%M IST")
                 item["has_conflict"] = (item.get("status") == "conflict") or bool((item.get("conflict_with") or "").strip())
                 matched.append((dt_ist.timestamp(), item))
+            elif (
+                include_overdue
+                and target_date == now_ist.date()
+                and dt_ist.date() < target_date
+                and str(item.get("status") or "").strip().lower() in ("open", "pending")
+                and str(item.get("source") or "").strip().lower() in AGENDA_SOURCES
+                and is_agenda_item(item)
+            ):
+                item["event_time_ist"] = dt_ist.strftime("%Y-%m-%d %H:%M IST")
+                item["has_conflict"] = (item.get("status") == "conflict") or bool((item.get("conflict_with") or "").strip())
+                item["overdue"] = True
+                item["overdue_days"] = (target_date - dt_ist.date()).days
+                overdue.append((dt_ist.timestamp(), item))
 
         matched.sort(key=lambda pair: pair[0])
-        items = [pair[1] for pair in matched]
+        overdue.sort(key=lambda pair: pair[0])
+        items = [pair[1] for pair in overdue] + [pair[1] for pair in matched]
         conflicts = [it for it in items if it.get("has_conflict")]
         return {
             "ok": True,
@@ -1542,6 +1557,7 @@ class BroStateDB:
             "canonical_path": "/home/tony/bro-pi/bro_state.db",
             "as_of_ist": now_ist.isoformat(),
             "count": len(items),
+            "overdue_count": len(overdue),
             "agenda_only": bool(agenda_only),
             "conflict_count": len(conflicts),
             "plans": items,

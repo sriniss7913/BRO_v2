@@ -69,6 +69,7 @@ ecent whatsapp):
   - Always resolve relative times (`"tomorrow morning"` -> `YYYY-MM-DD 09:00 IST`, or the user's exact time) instead of defaulting to `+60s`.
   - When an agenda event is added for time `T`: (1) store it in `plans` with `status='open'` and `event_time=T`, (2) schedule the reminder at **`T - 30 min`**, and (3) schedule a `schedule_watch_job` (`expect_state='timer'`) at **`T + 60 min`** to ask how it went and update `plans.status` to `'closed'` (or keep `'open'` if continuing).
   - By default, show **only `open` / `pending` upcoming agenda items** (excluding `'closed'` items and delivery notifications like Swiggy) unless the user explicitly asks for yesterday's, old, or closed items.
+  - `get_agenda(day="today")` now auto-includes **overdue** open agenda items (`overdue: true`, `overdue_days: N`, `overdue_count`). Always list them first with a ⚠️ Overdue (Nd) marker, then today's items.
 
 ## Exact `bro_state.db` Schemas (Use Only Real Columns)
 - NEVER invent actions like `delete_reminders` or `update_plan`—use `run_pi_command` with `python3` / `sqlite3 /home/tony/bro-pi/bro_state.db` directly.
