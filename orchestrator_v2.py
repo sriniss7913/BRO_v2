@@ -37,28 +37,6 @@ except Exception:  # pragma: no cover
 logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 
-_THINKING_EFFORTS = ("low", "medium", "high", "off")
-
-
-def get_thinking_effort() -> str:
-    """Read reasoning/thinking effort from bro_state.db config_kv (key='thinking_effort').
-    Allowed: low | medium | high | off. Default: medium."""
-    try:
-        import sqlite3 as _sq
-        _db = Path(__file__).resolve().parent / "bro_state.db"
-        _c = _sq.connect(str(_db), timeout=2.0)
-        try:
-            _r = _c.execute("SELECT value FROM config_kv WHERE key='thinking_effort'").fetchone()
-        finally:
-            _c.close()
-        _v = (_r[0] if _r and _r[0] else "").strip().lower()
-        if _v in _THINKING_EFFORTS:
-            return _v
-    except Exception:
-        pass
-    return "medium"
-
-
 
 class DeviceRegistry:
     """Real-time capability registry for phone_s24, pi_bro, and pc_worker."""
@@ -367,8 +345,8 @@ Required JSON Schema:
             raw = await asyncio.to_thread(
                 self._llm_for_provider(provider).chat_text,
                 [{"role": "user", "content": planner_prompt}],
-                thinking=(get_thinking_effort() != "off"),
-                reasoning_effort=(None if get_thinking_effort() == "off" else get_thinking_effort()),
+                thinking=True,
+                reasoning_effort="low",
                 max_tokens=4096,
                 temperature=0.1,
                 response_format=DeepSeekClient.strict_planner_schema(),
@@ -461,8 +439,8 @@ Required JSON Schema:
                 raw = await asyncio.to_thread(
                     self._llm_for_provider(provider).chat_text,
                     [{"role": "user", "content": replan_prompt}],
-                    thinking=(get_thinking_effort() != "off"),
-                    reasoning_effort=(None if get_thinking_effort() == "off" else get_thinking_effort()),
+                    thinking=True,
+                    reasoning_effort="low",
                     max_tokens=4096,
                     temperature=0.1,
                     response_format=DeepSeekClient.strict_planner_schema(),
@@ -1164,6 +1142,33 @@ Required JSON Schema:
                         pass
                 return {"status": "ok", "data": {"batch_id": bid, "status": "stopped"}, "error_code": None}
 
+            if action == "list_mcp_tools":
+                import mcp_host
+                srv = str(params.get("server") or "").strip()
+                if not srv:
+                    return {"status": "ok", "data": {"servers": mcp_host.list_servers()}, "error_code": None}
+                res = await asyncio.to_thread(mcp_host.list_tools, srv)
+                return {"status": "ok" if res.get("ok") else "error", "data": res, "error_code": None if res.get("ok") else "mcp_list_failed"}
+
+            if action == "call_mcp_tool":
+                import mcp_host
+                srv = str(params.get("server") or "").strip()
+                tool = str(params.get("tool") or "").strip()
+                args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                if not srv or not tool:
+                    return {"status": "error", "error_code": "missing_mcp_args", "data": "server and tool are required for call_mcp_tool."}
+                res = await asyncio.to_thread(mcp_host.call_tool, srv, tool, args)
+                return {"status": "ok" if res.get("ok") else "error", "data": res, "error_code": None if res.get("ok") else "mcp_call_failed"}
+
+            if action == "install_mcp_server":
+                import mcp_host
+                name = str(params.get("name") or "").strip()
+                cmd = str(params.get("command") or "").strip()
+                args = params.get("args") if isinstance(params.get("args"), list) else []
+                env = params.get("env") if isinstance(params.get("env"), dict) else None
+                res = await asyncio.to_thread(mcp_host.register_server, name, cmd, args, env)
+                return {"status": "ok" if res.get("ok") else "error", "data": res, "error_code": None if res.get("ok") else "mcp_install_failed"}
+
             if action == "push_file_to_pc":
                 import base64 as _b64
                 fpath = str(params.get("path") or params.get("source_path") or "").strip()
@@ -1457,6 +1462,9 @@ Required JSON Schema:
             _fn("push_file_to_phone", "Send a Pi file (e.g. /home/tony/ups_on.py or /home/tony/shared/...) directly as an attachment into the phone chat.", {"path": {"type": "string"}}, ["path"]),
             _fn("save_skill", "Save or update a reusable skill playbook in brain/skills/<name>.md and broadcast brain_updated.", {"name": {"type": "string"}, "description": {"type": "string"}, "triggers": {"type": "array", "items": {"type": "string"}}, "instructions": {"type": "string"}}, ["name", "description", "instructions"]),
             _fn("manage_user_rule", "Add or delete a persistent rule in brain/user.md ONLY when explicitly requested.", {"rule_action": {"type": "string", "enum": ["add", "delete"]}, "rule_text": {"type": "string"}}, ["rule_action", "rule_text"]),
+            _fn("list_mcp_tools", "List installed Claude/AGY-compatible MCP servers (omit server) or list the tools of one server from mcp_servers.json.", {"server": {"type": "string"}}),
+            _fn("call_mcp_tool", "Invoke a tool on an installed stdio MCP server configured in mcp_servers.json.", {"server": {"type": "string"}, "tool": {"type": "string"}, "arguments": {"type": "object"}}, ["server", "tool"]),
+            _fn("install_mcp_server", "Persistently register a Claude/AGY-compatible stdio MCP server into /home/tony/bro-pi/mcp_servers.json (clone/install repo dependencies via run_pi_command first if given a GitHub URL).", {"name": {"type": "string"}, "command": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}, "env": {"type": "object"}}, ["name", "command"]),
         ]
 
     async def _run_unified_deepseek_loop(
@@ -1549,6 +1557,41 @@ Operating Rules:
                 for r in step_results.values()
             )
 
+        current_status = ["Analyzing your request now"]
+        _hb_stop = asyncio.Event()
+
+        async def _status_heartbeat() -> None:
+            while not _hb_stop.is_set():
+                try:
+                    await asyncio.wait_for(_hb_stop.wait(), timeout=45.0)
+                    return
+                except asyncio.TimeoutError:
+                    if _hb_stop.is_set():
+                        return
+                    try:
+                        await self.agent.emit_live_step(
+                            session_id,
+                            current_status[0],
+                            status="running",
+                            detail="Still working (45s update)",
+                            job_id=f"{turn_id}:hb",
+                        )
+                        if not _hb_stop.is_set():
+                            await self.agent.ws_hub.send_to(
+                                "phone",
+                                {
+                                    "type": "status_speak",
+                                    "session_id": session_id,
+                                    "turn_id": turn_id,
+                                    "message": current_status[0],
+                                    "speak": True,
+                                },
+                            )
+                    except Exception:
+                        pass
+
+        _hb_task = asyncio.create_task(_status_heartbeat())
+
         for round_idx in range(max_steps):
             kwargs: dict[str, Any] = {
                 "model": llm_wrapper.MODEL_ID,
@@ -1558,12 +1601,8 @@ Operating Rules:
                 "temperature": 0.2,
             }
             if provider != "nvidia":
-                _eff = get_thinking_effort()
-                if _eff == "off":
-                    kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
-                else:
-                    kwargs["reasoning_effort"] = _eff
-                    kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
+                kwargs["reasoning_effort"] = "low"
+                kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
             resp = await asyncio.to_thread(client.chat.completions.create, **kwargs)
             msg = resp.choices[0].message
             tool_calls = getattr(msg, "tool_calls", None) or []
@@ -1589,6 +1628,13 @@ Operating Rules:
                     convo.append({
                         "role": "user",
                         "content": "Do NOT stop or say 'I will check next'. Execute the next tool call RIGHT NOW and only reply once you have the verified final answer.",
+                    })
+                    continue
+                if draft and "DSML" in draft and round_idx < max_steps - 1:
+                    convo.append({"role": "assistant", "content": "Attempted invalid XML tool call."})
+                    convo.append({
+                        "role": "user",
+                        "content": "Do NOT output raw DSML/XML tool tags in text. Call the proper JSON tool function (e.g. phone_action, run_pi_command, search_file_index) directly.",
                     })
                     continue
                 if (not _any_ok_step()) and claim_nudges < 2 and round_idx < max_steps - 1 and draft and claim_re.search(draft):
@@ -1641,8 +1687,41 @@ Operating Rules:
                 arg_preview = ", ".join(f"{k}={str(v)[:40]}" for k, v in (targs or {}).items())[:120]
                 step_detail = f"{rc_snippet} ({arg_preview})" if rc_snippet and arg_preview else (rc_snippet or arg_preview)
                 step_job_id = f"{turn_id}:{step_seq}"
+                _tool_labels = {
+                    "run_pi_command": "Running Pi shell command",
+                    "run_pi_background": "Starting background Pi command",
+                    "poll_pi_background": "Checking background job log",
+                    "start_batch_job": "Launching checkpointed batch worker",
+                    "get_batch_status": "Checking batch job progress",
+                    "stop_batch_job": "Stopping running batch job",
+                    "get_agenda": "Reading today's agenda plans",
+                    "create_reminder": "Saving new reminder now",
+                    "schedule_watch_job": "Scheduling watch follow-up job",
+                    "get_spend_summary": "Summarizing recent spend records",
+                    "get_health_summary": "Checking daily health stats",
+                    "query_whatsapp_notifications": "Searching WhatsApp notification log",
+                    "search_file_index": "Searching indexed device files",
+                    "read_document": "Reading attached document text",
+                    "analyze_image": "Analyzing image with vision",
+                    "list_phone_files": "Listing Galaxy S24 folder",
+                    "web_search": "Searching the web now",
+                    "ups_servo_control": "Toggling Pi UPS relay",
+                    "get_phone_network_info": "Checking phone network status",
+                    "phone_action": "Controlling Galaxy S24 screen",
+                    "push_file_to_pc": "Sending file to Windows PC",
+                    "pc_edit": "Editing file on Windows PC",
+                    "pc_action": "Running Windows PC action",
+                    "push_file_to_phone": "Sending file to Galaxy S24",
+                    "save_skill": "Saving reusable brain skill",
+                    "manage_user_rule": "Updating persistent user rule",
+                    "list_mcp_tools": "Listing installed MCP tools",
+                    "call_mcp_tool": "Running external MCP tool",
+                    "install_mcp_server": "Installing new MCP server",
+                }
+                short_status = _tool_labels.get(tname, f"Executing {tname.replace('_', ' ')}")
+                current_status[0] = short_status
                 try:
-                    await self.agent.emit_live_step(session_id, f"Step {step_seq}: {tname}", status="running", detail=step_detail, job_id=step_job_id)
+                    await self.agent.emit_live_step(session_id, short_status, status="running", detail=step_detail, job_id=step_job_id)
                 except Exception:
                     pass
 
@@ -1760,6 +1839,8 @@ Operating Rules:
                 except Exception as exc:
                     logger.warning("Gemini fallback summary failed: %s", exc)
 
+        _hb_stop.set()
+        _hb_task.cancel()
         if turn_id:
             self._is_watch_followup_turn.pop(turn_id, None)
         cits = self.agent._turn_citations.pop(turn_id, []) if turn_id else []
@@ -1770,6 +1851,10 @@ Operating Rules:
         if final_reply and ("DSML" in final_reply):
             import re as _re
             final_reply = _re.sub(r"<[｜|]DSML[｜|].*$", "", final_reply, flags=_re.DOTALL).strip()
+        try:
+            self.agent.bro_db.auto_title_session(session_id, message, final_reply)
+        except Exception:
+            pass
         return {
             "ok": True,
             "reply": final_reply or self._format_safe_fallback_reply(step_results),
@@ -1789,6 +1874,39 @@ Operating Rules:
         self._active_provider = provider
         if attachment_ids:
             return await self._handle_attached_turn(message, attachment_ids, provider, session_id=session_id)
+        if not is_watch_followup:
+            import re as _gre
+            _clean = _gre.sub(r"[^a-zA-Z\s\u0B80-\u0BFF]", "", (message or "")).strip().lower()
+            _clean = " ".join(_clean.split())
+            _instant_replies = {
+                "hi": "Hi Srini! How can I help?",
+                "hii": "Hi Srini! How can I help?",
+                "hello": "Hello Srini! How can I help?",
+                "hey": "Hey Srini! What do you need?",
+                "hey bro": "Hey Srini! Ready when you are.",
+                "hi bro": "Hi Srini! Ready when you are.",
+                "vanakkam": "வணக்கம் ஸ்ரீனி! என்ன உதவி வேணும்?",
+                "good morning": "Good morning Srini! What's on your list today?",
+                "good afternoon": "Good afternoon Srini! How can I help?",
+                "good evening": "Good evening Srini! How can I help?",
+                "good night": "Good night Srini! Rest well.",
+                "thanks": "Anytime, Srini!",
+                "thank you": "Anytime, Srini!",
+                "nandri": "எப்போதும் உதவ ரெடி, ஸ்ரீனி!",
+                "bye": "Bye Srini! Ping me anytime.",
+                "bye bye": "Bye Srini! Catch you later.",
+                "see you": "See you later, Srini!",
+            }
+            if _clean in _instant_replies:
+                return {
+                    "ok": True,
+                    "reply": _instant_replies[_clean],
+                    "estimated_inr": 0.0,
+                    "citations": [],
+                    "images": [],
+                    "attachments": [],
+                    "step_results": {},
+                }
         if turn_id and is_watch_followup:
             self._is_watch_followup_turn[turn_id] = True
         if provider in ("deepseek", "nvidia"):

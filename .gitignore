@@ -15,3 +15,6 @@ data/
 .agenda_listener_cursor
 *.corrupt*
 bro_state.db*
+
+# MCP server config may contain API tokens
+mcp_servers.json
