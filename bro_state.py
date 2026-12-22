@@ -21,6 +21,31 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# --- Agenda vs reminder/notification classification (plans table) ---
+AGENDA_SOURCES = {"user", "manual", "bro_agenda", "agenda", "calendar"}
+AGENDA_SOURCE_KEYWORDS = ("calendar", "outlook", "teams", "meeting", "event")
+NON_AGENDA_SOURCES = {"com.example.bro", "bro_reminder", "bro_watch", "watch_job"}
+NON_AGENDA_STATUSES = {"closed", "reminded", "reminder_scheduled", "cancelled", "canceled", "done", "expired"}
+
+
+def is_agenda_item(item: dict[str, Any]) -> bool:
+    """True only for real agenda/calendar items — excludes BRO reminders, watch jobs and app notification ads."""
+    src = str(item.get("source") or "").strip().lower()
+    title = str(item.get("title") or "").strip().lower()
+    status = str(item.get("status") or "").strip().lower()
+    if status in NON_AGENDA_STATUSES:
+        return False
+    if src in NON_AGENDA_SOURCES:
+        return False
+    if src in AGENDA_SOURCES:
+        return True
+    if any(k in src for k in AGENDA_SOURCE_KEYWORDS):
+        return True
+    if "reminder" in title or "b.r.o." in title:
+        return False
+    return False
+
+
 def _cosine_sim(a: bytes | None, b: list[float] | None) -> float:
     if not a or not b or len(a) != len(b) * 4:
         return 0.0
@@ -257,6 +282,43 @@ class BroStateDB:
                     raw_json TEXT NOT NULL DEFAULT '{}',
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS batch_jobs (
+                    batch_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL DEFAULT 'default',
+                    title TEXT NOT NULL,
+                    goal TEXT NOT NULL DEFAULT '',
+                    verify_cmd TEXT NOT NULL DEFAULT '',
+                    workdir TEXT NOT NULL DEFAULT '',
+                    device TEXT NOT NULL DEFAULT 'pi',
+                    status TEXT NOT NULL DEFAULT 'running',
+                    total_items INTEGER NOT NULL DEFAULT 0,
+                    done_items INTEGER NOT NULL DEFAULT 0,
+                    failed_items INTEGER NOT NULL DEFAULT 0,
+                    pid INTEGER NOT NULL DEFAULT 0,
+                    log_path TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS batch_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    command TEXT NOT NULL,
+                    verify_cmd TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    output_tail TEXT NOT NULL DEFAULT '',
+                    error TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_batch_items_batch_seq ON batch_items(batch_id, seq);
+                CREATE TABLE IF NOT EXISTS pending_phone_alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             for col_sql in (
@@ -409,10 +471,14 @@ class BroStateDB:
 
     def list_sessions(self, limit: int = 40) -> list[dict[str, Any]]:
         with self._lock:
-            try:
-                self._conn.execute("ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''")
-            except Exception:
-                pass
+            for col_sql in (
+                "ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE sessions ADD COLUMN category TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    self._conn.execute(col_sql)
+                except Exception:
+                    pass
             rows = self._conn.execute(
                 """
                 SELECT session_id,
@@ -425,15 +491,92 @@ class BroStateDB:
                            NULLIF(rolling_summary, ''),
                            session_id
                        ) AS title,
+                       COALESCE(category, '') AS category,
                        rolling_summary,
                        updated_at
                 FROM sessions
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,
-                (max(1, min(limit, 100)),),
+                (max(1, min(int(limit), 100)),),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def rename_session(self, session_id: str, title: str, category: str = "") -> dict[str, Any]:
+        sid = (session_id or "").strip()
+        clean_title = " ".join((title or "").split())[:80]
+        clean_cat = " ".join((category or "").split())[:24]
+        if not sid or not clean_title:
+            return {"ok": False, "error": "session_id and title are required"}
+        now = _utc_now()
+        with self._lock:
+            for col_sql in (
+                "ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE sessions ADD COLUMN category TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    self._conn.execute(col_sql)
+                except Exception:
+                    pass
+            self._conn.execute(
+                "INSERT OR IGNORE INTO sessions(session_id, rolling_summary, created_at, updated_at) VALUES (?, '', ?, ?)",
+                (sid, now, now),
+            )
+            if clean_cat:
+                self._conn.execute(
+                    "UPDATE sessions SET title = ?, category = ?, updated_at = ? WHERE session_id = ?",
+                    (clean_title, clean_cat, now, sid),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE sessions SET title = ?, updated_at = ? WHERE session_id = ?",
+                    (clean_title, now, sid),
+                )
+            self._conn.commit()
+        return {"ok": True, "session_id": sid, "title": clean_title, "category": clean_cat}
+
+    def auto_title_session(self, session_id: str, user_msg: str, assistant_msg: str = "") -> None:
+        """Auto-generate a `Category • Short Summary` title if session has no custom title yet."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return
+        with self._lock:
+            for col_sql in (
+                "ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE sessions ADD COLUMN category TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    self._conn.execute(col_sql)
+                except Exception:
+                    pass
+            row = self._conn.execute("SELECT title FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+            if row and (row["title"] or "").strip():
+                return
+        blob = f"{user_msg} {assistant_msg[:400]}".lower()
+        if any(k in blob for k in ("karishya", "batch", "tsc", "commit", "git", "branch", "orchestrator", "bug", "error", "api", "code", "deploy")):
+            cat = "Dev"
+        elif any(k in blob for k in ("spend", "expense", "upi", "bank", "rs", "inr", "salary", "payment", "budget")):
+            cat = "Finance"
+        elif any(k in blob for k in ("reminder", "agenda", "plan", "meeting", "schedule", "tomorrow", "calendar")):
+            cat = "PA"
+        elif any(k in blob for k in ("steps", "sleep", "health", "weight", "heart", "walk", "workout")):
+            cat = "Health"
+        elif any(k in blob for k in ("file", "pdf", "download", "folder", "photo", "gallery", "pan card", "screenshot")):
+            cat = "Files"
+        elif any(k in blob for k in ("whatsapp", "notification", "adb", "s24", "phone", "call")):
+            cat = "Phone"
+        elif any(k in blob for k in ("ups", "pc", "laptop", "stark", "srini")):
+            cat = "PC"
+        else:
+            cat = "Chat"
+        import re as _re
+        clean_src = (assistant_msg if assistant_msg and len(assistant_msg) < 120 else user_msg) or user_msg
+        clean_src = _re.sub(r"[*_`#\[\](){}<>]", " ", clean_src)
+        stop = {"the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "to", "for", "of", "and", "or", "can", "you", "me", "my", "please", "check", "tell", "give", "ok", "yes", "no", "i", "it", "this", "that"}
+        words = [w for w in clean_src.split() if len(w) > 1 and w.lower() not in stop][:4]
+        summary = " ".join(words).strip()[:42] or "General Chat"
+        title = f"{cat} • {summary}"
+        self.rename_session(sid, title, category=cat)
 
     def delete_session(self, session_id: str) -> dict[str, Any]:
         sid = (session_id or "").strip()
@@ -1346,7 +1489,7 @@ class BroStateDB:
             )
             self._conn.commit()
 
-    def get_agenda(self, day: str = "today") -> dict:
+    def get_agenda(self, day: str = "today", agenda_only: bool = True) -> dict:
         from datetime import datetime as _dt, timedelta as _td, timezone as _tz
         from zoneinfo import ZoneInfo as _ZI
 
@@ -1379,6 +1522,8 @@ class BroStateDB:
             except Exception:
                 continue
             if dt_ist.date() == target_date:
+                if agenda_only and not is_agenda_item(item):
+                    continue
                 item["event_time_ist"] = dt_ist.strftime("%Y-%m-%d %H:%M IST")
                 item["has_conflict"] = (item.get("status") == "conflict") or bool((item.get("conflict_with") or "").strip())
                 matched.append((dt_ist.timestamp(), item))
@@ -1397,6 +1542,7 @@ class BroStateDB:
             "canonical_path": "/home/tony/bro-pi/bro_state.db",
             "as_of_ist": now_ist.isoformat(),
             "count": len(items),
+            "agenda_only": bool(agenda_only),
             "conflict_count": len(conflicts),
             "plans": items,
         }
@@ -1846,6 +1992,182 @@ class BroStateDB:
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
+
+    def create_batch_job(
+        self,
+        batch_id: str,
+        session_id: str,
+        title: str,
+        goal: str,
+        items: list[dict[str, Any]],
+        verify_cmd: str = "",
+        workdir: str = "",
+        device: str = "pi",
+        log_path: str = "",
+    ) -> dict[str, Any]:
+        """Persist a multi-item batch job and its ordered items for background execution."""
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO batch_jobs (
+                    batch_id, session_id, title, goal, verify_cmd, workdir, device,
+                    status, total_items, done_items, failed_items, pid, log_path, summary,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 0, 0, ?, '', ?, ?)
+                """,
+                (
+                    batch_id,
+                    (session_id or "default").strip() or "default",
+                    title[:300],
+                    goal[:2000],
+                    verify_cmd[:1000],
+                    workdir[:500],
+                    (device or "pi")[:40],
+                    len(items),
+                    log_path[:500],
+                    now,
+                    now,
+                ),
+            )
+            for idx, item in enumerate(items, 1):
+                it_title = str(item.get("title") or f"Item {idx}").strip()[:300]
+                it_cmd = str(item.get("command") or "").strip()
+                it_vcmd = str(item.get("verify_cmd") or "").strip()[:1000]
+                self._conn.execute(
+                    """
+                    INSERT INTO batch_items (
+                        batch_id, seq, title, command, verify_cmd, status, attempts, output_tail, error, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'pending', 0, '', '', ?)
+                    """,
+                    (batch_id, idx, it_title, it_cmd, it_vcmd, now),
+                )
+            self._conn.commit()
+        return self.get_batch_job(batch_id) or {"batch_id": batch_id, "status": "running", "total_items": len(items)}
+
+    def set_batch_job_pid(self, batch_id: str, pid: int) -> None:
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE batch_jobs SET pid = ?, updated_at = ? WHERE batch_id = ?",
+                (int(pid), now, batch_id),
+            )
+            self._conn.commit()
+
+    def update_batch_item(
+        self,
+        item_id: int,
+        status: str,
+        attempts: int,
+        output_tail: str = "",
+        error: str = "",
+    ) -> None:
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE batch_items
+                SET status = ?, attempts = ?, output_tail = ?, error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, int(attempts), (output_tail or "")[-4000:], (error or "")[:1000], now, int(item_id)),
+            )
+            self._conn.commit()
+
+    def refresh_batch_job_counts(self, batch_id: str) -> dict[str, int]:
+        now = _utc_now()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done_cnt,
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS fail_cnt
+                FROM batch_items WHERE batch_id = ?
+                """,
+                (batch_id,),
+            ).fetchone()
+            total = int((row["total"] if row else 0) or 0)
+            done_cnt = int((row["done_cnt"] if row else 0) or 0)
+            fail_cnt = int((row["fail_cnt"] if row else 0) or 0)
+            self._conn.execute(
+                """
+                UPDATE batch_jobs
+                SET total_items = ?, done_items = ?, failed_items = ?, updated_at = ?
+                WHERE batch_id = ?
+                """,
+                (total, done_cnt, fail_cnt, now, batch_id),
+            )
+            self._conn.commit()
+        return {"total": total, "done": done_cnt, "failed": fail_cnt}
+
+    def finish_batch_job(self, batch_id: str, status: str, summary: str = "") -> None:
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE batch_jobs SET status = ?, summary = ?, updated_at = ? WHERE batch_id = ?",
+                (status, (summary or "")[:4000], now, batch_id),
+            )
+            self._conn.commit()
+
+    def stop_batch_job(self, batch_id: str) -> dict[str, Any] | None:
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE batch_jobs SET status = 'stopped', updated_at = ? WHERE batch_id = ? AND status = 'running'",
+                (now, batch_id),
+            )
+            self._conn.commit()
+        return self.get_batch_job(batch_id)
+
+    def get_batch_job(self, batch_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._conn.execute("SELECT * FROM batch_jobs WHERE batch_id = ?", (batch_id,)).fetchone()
+            if not job:
+                return None
+            items = self._conn.execute(
+                "SELECT id, seq, title, command, verify_cmd, status, attempts, output_tail, error, updated_at FROM batch_items WHERE batch_id = ? ORDER BY seq ASC",
+                (batch_id,),
+            ).fetchall()
+        out = dict(job)
+        out["items"] = [dict(i) for i in items]
+        return out
+
+    def list_batch_jobs(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT batch_id, session_id, title, status, total_items, done_items, failed_items, pid, log_path, created_at, updated_at FROM batch_jobs ORDER BY created_at DESC LIMIT ?",
+                (max(1, min(int(limit), 30)),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def enqueue_phone_alert(self, payload: dict[str, Any]) -> None:
+        """Store a phone alert for delivery when /ws/phone reconnects."""
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO pending_phone_alerts (payload_json, created_at) VALUES (?, ?)",
+                (json.dumps(payload, ensure_ascii=False), now),
+            )
+            self._conn.commit()
+
+    def pop_pending_phone_alerts(self) -> list[dict[str, Any]]:
+        """Atomically fetch and clear queued phone alerts."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, payload_json FROM pending_phone_alerts ORDER BY id ASC"
+            ).fetchall()
+            if not rows:
+                return []
+            self._conn.execute("DELETE FROM pending_phone_alerts")
+            self._conn.commit()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                out.append(json.loads(r["payload_json"]))
+            except Exception:
+                continue
+        return out
 
 
 class MemoryManager:

@@ -25,7 +25,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import uvicorn
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from google import genai
@@ -72,6 +72,7 @@ class CancelRequest(BaseModel):
     turn_id: str | None = None
     request_id: str | None = None
     session_id: str = "default"
+    scope: str = ""
 
 
 class SyncTurnsRequest(BaseModel):
@@ -1899,10 +1900,24 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
+        active_prov = agent.bro_db.get_llm_provider() or "gemini"
+        nv_m = ""
+        if active_prov in ("nvidia", "nimotron"):
+            try:
+                _, nv_m = agent.bro_db.get_nvidia_config()
+            except Exception:
+                nv_m = ""
+        active_mod = (
+            "deepseek-4-1-flash-1214" if active_prov == "deepseek"
+            else (nv_m or "nvidia") if active_prov in ("nvidia", "nimotron")
+            else agent.config.gemini_model
+        )
         return {
             "status": "ok",
             "service": "bro-pi-primary",
             "model": agent.config.gemini_model,
+            "active_provider": active_prov,
+            "active_model": active_mod,
             "daily_spend_inr": round(agent.state.get_daily_spend_inr(), 4),
             "daily_budget_inr": agent.config.daily_budget_inr,
             "allowed_roots": [str(r) for r in agent.config.allowed_roots],
@@ -1927,12 +1942,20 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
 
     @app.post("/chat/cancel")
     async def cancel_chat(req: CancelRequest, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        from adb_ui_agent import request_phone_ui_cancel
         tid = (req.turn_id or req.request_id or "").strip()
+        scope = (req.scope or "").strip().lower()
+        if scope == "phone_ui":
+            request_phone_ui_cancel()
+            await agent.ws_hub.emit_step("phone", req.session_id, tid or "phone_ui", "cancelled", "Phone UI automation cancelled", "")
+            return {"ok": True, "scope": "phone_ui", "cancelled": tid or "phone_ui"}
         if tid:
+            request_phone_ui_cancel()
             app.state.cancelled_ids.add(tid)
             task = app.state.active_tasks.get(tid)
             if task is not None and not task.done():
                 task.cancel()
+            await agent.ws_hub.emit_step("phone", req.session_id, tid, "cancelled", "Task cancelled", "")
         return {"ok": True, "cancelled": tid}
 
     @app.post("/chat")
@@ -1945,6 +1968,11 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
 
         turn_id = (req.turn_id or req.request_id or str(uuid.uuid4())).strip()
         app.state.cancelled_ids.discard(turn_id)
+        try:
+            from adb_ui_agent import clear_phone_ui_cancel
+            clear_phone_ui_cancel()
+        except Exception:
+            pass
         agent.state.upsert_turns([
             {
                 "turn_id": turn_id,
@@ -2039,6 +2067,11 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
 
         turn_id = (req.turn_id or req.request_id or str(uuid.uuid4())).strip()
         app.state.cancelled_ids.discard(turn_id)
+        try:
+            from adb_ui_agent import clear_phone_ui_cancel
+            clear_phone_ui_cancel()
+        except Exception:
+            pass
         task = asyncio.create_task(agent.chat_audio(wav_bytes, session_id=req.session_id, locale=req.locale, turn_id=turn_id))
         app.state.active_tasks[turn_id] = task
         try:
@@ -2330,6 +2363,87 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
     async def get_sessions(limit: int = 40, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
         return {"ok": True, "sessions": agent.bro_db.list_sessions(limit=limit)}
 
+    @app.post("/sessions/{session_id}/rename")
+    async def rename_session_route(session_id: str, request: Request, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        body = await request.json()
+        return agent.bro_db.rename_session(
+            session_id=session_id,
+            title=str(body.get("title") or ""),
+            category=str(body.get("category") or ""),
+        )
+
+    @app.get("/today-glance")
+    async def today_glance_route(_auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+        day_str = now_ist.strftime("%Y-%m-%d")
+        try:
+            ag = agent.bro_db.get_agenda(day="today", agenda_only=True)
+            today_plans = list(ag.get("plans") or [])
+            next_title = str(today_plans[0].get("title") or "")[:36] if today_plans else "No events"
+        except Exception:
+            today_plans, next_title = [], "No events"
+        try:
+            spend = agent.bro_db.get_spend_summary("today")
+            spend_inr = round(float(spend.get("total_spend") or spend.get("total_inr") or spend.get("total") or 0.0), 0)
+        except Exception:
+            spend_inr = 0.0
+        try:
+            h = agent.bro_db.get_health_day(day_str) or {}
+            steps = int(h.get("steps") or 0)
+            sleep_m = int(h.get("sleep_minutes") or 0)
+        except Exception:
+            steps, sleep_m = 0, 0
+        try:
+            fc = agent.bro_db.get_file_index_counts()
+            files_total = sum(int(v or 0) for v in (fc.values() if isinstance(fc, dict) else []))
+        except Exception:
+            files_total = 0
+        return {
+            "ok": True,
+            "day": day_str,
+            "agenda_count": len(today_plans),
+            "next_event": next_title,
+            "spend_today_inr": spend_inr,
+            "steps": steps,
+            "sleep_minutes": sleep_m,
+            "files_indexed": files_total,
+        }
+
+    @app.get("/batches")
+    async def list_batches_route(limit: int = 10, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        rows = agent.bro_db.list_batch_jobs(limit=limit)
+        detailed = []
+        for r in rows:
+            if r.get("status") == "running":
+                full = agent.bro_db.get_batch_job(r["batch_id"])
+                if full:
+                    r = {
+                        **r,
+                        "summary": full.get("summary", ""),
+                        "items": [
+                            {"seq": i["seq"], "title": i["title"], "status": i["status"], "error": i["error"]}
+                            for i in (full.get("items") or [])
+                        ],
+                    }
+            detailed.append(r)
+        return {"ok": True, "batches": detailed}
+
+    @app.post("/batches/{batch_id}/stop")
+    async def stop_batch_route(batch_id: str, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        job = agent.bro_db.stop_batch_job(batch_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Batch job not found")
+        pid = int(job.get("pid") or 0)
+        if pid > 0:
+            try:
+                import signal as _sig
+                os.kill(pid, _sig.SIGTERM)
+            except Exception:
+                pass
+        return {"ok": True, "batch_id": batch_id, "status": "stopped"}
+
     @app.delete("/sessions/{session_id}")
     async def delete_session_route(session_id: str, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
         return agent.bro_db.delete_session(session_id)
@@ -2444,6 +2558,13 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
                 "brain_version": agent.brain.get_manifest().get("version", ""),
             },
         )
+        if device == "phone":
+            for pending in agent.bro_db.pop_pending_phone_alerts():
+                try:
+                    await websocket.send_text(json.dumps(pending, ensure_ascii=False))
+                except Exception:
+                    agent.bro_db.enqueue_phone_alert(pending)
+                    break
         if device == "pc":
             nv_k, nv_m = agent.bro_db.get_nvidia_config()
             await websocket.send_text(
@@ -2681,6 +2802,59 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
                 source=str(u.get("source", "pc_sync")),
             )
         return {"ok": True, "memories_merged": len(req.memories), "usage_merged": len(req.usage)}
+
+    @app.post("/internal/batch_notify")
+    async def internal_batch_notify(request: Request) -> dict[str, Any]:
+        client_host = (request.client.host if request.client else "") or ""
+        if client_host not in ("127.0.0.1", "::1", "localhost"):
+            raise HTTPException(status_code=403, detail="Localhost only")
+        body = await request.json()
+        batch_id = str(body.get("batch_id") or "")
+        sid = str(body.get("session_id") or "default")
+        title = str(body.get("title") or batch_id or "Batch Job")
+        ok = bool(body.get("ok", True))
+        summary = str(body.get("summary") or f"Batch job {title} finished.")
+        try:
+            agent.bro_db.add_message(
+                sid,
+                "assistant",
+                summary,
+                turn_id=batch_id or None,
+                source_agent="pi_bro",
+                target_agent="phone_s24",
+            )
+        except Exception as exc:
+            logger.warning("batch_notify add_message failed: %s", exc)
+        await agent.ws_hub.emit_step(
+            "phone",
+            sid,
+            batch_id or "batch",
+            "completed" if ok else "error",
+            f"Batch {'done' if ok else 'finished with errors'}: {title[:60]}",
+            summary[:160],
+        )
+        alert_payload = {
+            "type": "watch_job_alert",
+            "job_id": batch_id,
+            "session_id": sid,
+            "title": f"Batch Job {'Completed' if ok else 'Needs Attention'}",
+            "message": summary[:300],
+            "speak": True,
+        }
+        sent_alert = await agent.ws_hub.send_to("phone", alert_payload)
+        if sent_alert == 0:
+            agent.bro_db.enqueue_phone_alert(alert_payload)
+        await agent.ws_hub.send_to(
+            "phone",
+            {
+                "type": "chat_result",
+                "turn_id": batch_id,
+                "session_id": sid,
+                "ok": ok,
+                "reply": summary,
+            },
+        )
+        return {"ok": True, "batch_id": batch_id, "delivered": sent_alert > 0}
 
     @app.websocket("/live/ws")
     async def live_ws(
