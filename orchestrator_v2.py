@@ -757,6 +757,10 @@ Required JSON Schema:
                 period = str(params.get("period") or "today")
                 return {"status": "ok", "data": self.agent.bro_db.get_spend_summary(period=period), "error_code": None}
 
+            if action in ("get_llm_cost", "llm_cost", "llm_spend", "model_cost"):
+                period = str(params.get("period") or "today")
+                return {"status": "ok", "data": self.agent.state.get_llm_cost_summary(period=period), "error_code": None}
+
             if action in ("get_health_summary", "health_summary", "health"):
                 days = int(params.get("days") or 7)
                 day = params.get("day")
@@ -1446,6 +1450,7 @@ Required JSON Schema:
             _fn("create_reminder", "Create a reminder in bro_state.db.", {"title": {"type": "string"}, "trigger_time_ist": {"type": "string", "description": "YYYY-MM-DD HH:MM"}, "delay_seconds": {"type": "integer"}}, ["title"]),
             _fn("schedule_watch_job", "Schedule a durable watch/timer job for deferred/conditional checks.", {"description": {"type": "string"}, "target_host": {"type": "string"}, "expect_state": {"type": "string", "description": "timer | online | offline"}, "delay_seconds": {"type": "integer"}, "followup_instruction": {"type": "string"}}, ["description", "followup_instruction"]),
             _fn("get_spend_summary", "Get UPI/bank spend summary for today or month.", {"period": {"type": "string", "description": "today | month"}}, ["period"]),
+            _fn("get_llm_cost", "Get LLM API cost (DeepSeek/Gemini) in INR from usage_ledger for today, month, week, or a YYYY-MM-DD date.", {"period": {"type": "string", "description": "today | month | week | YYYY-MM-DD"}}, ["period"]),
             _fn("get_health_summary", "Get health_daily summary (steps, sleep, screen time) for recent days or one day.", {"days": {"type": "integer", "description": "number of recent days (default 7)"}, "day": {"type": "string", "description": "today | yesterday | YYYY-MM-DD (optional)"}}),
             _fn("query_whatsapp_notifications", "Query passive WhatsApp notifications from chat_journal.", {"sender": {"type": "string"}, "query": {"type": "string"}, "limit": {"type": "integer"}}),
             _fn("search_file_index", "Search indexed files across pi, pc, phone; pass refresh_bucket='downloads'|'whatsapp' for live folder refresh.", {"query": {"type": "string"}, "device": {"type": "string"}, "bucket": {"type": "string"}, "refresh_bucket": {"type": "string"}}),
@@ -1604,6 +1609,26 @@ Operating Rules:
                 kwargs["reasoning_effort"] = "low"
                 kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
             resp = await asyncio.to_thread(client.chat.completions.create, **kwargs)
+            try:
+                _u = getattr(resp, "usage", None)
+                if _u is not None:
+                    _in = int(getattr(_u, "prompt_tokens", 0) or 0)
+                    _out = int(getattr(_u, "completion_tokens", 0) or 0)
+                    _cached = int(getattr(_u, "prompt_cache_hit_tokens", 0) or 0)
+                    if not _cached:
+                        _det = getattr(_u, "prompt_tokens_details", None)
+                        _cached = int(getattr(_det, "cached_tokens", 0) or 0) if _det is not None else 0
+                    if _in or _out:
+                        self.agent.state.record_usage(
+                            llm_wrapper.MODEL_ID,
+                            _in,
+                            _out,
+                            source=f"hub_{provider}",
+                            cached_tokens=_cached,
+                            provider=provider,
+                        )
+            except Exception:
+                pass
             msg = resp.choices[0].message
             tool_calls = getattr(msg, "tool_calls", None) or []
             if not tool_calls:
@@ -1698,6 +1723,7 @@ Operating Rules:
                     "create_reminder": "Saving new reminder now",
                     "schedule_watch_job": "Scheduling watch follow-up job",
                     "get_spend_summary": "Summarizing recent spend records",
+                    "get_llm_cost": "Checking LLM API cost",
                     "get_health_summary": "Checking daily health stats",
                     "query_whatsapp_notifications": "Searching WhatsApp notification log",
                     "search_file_index": "Searching indexed device files",
@@ -1997,7 +2023,7 @@ Operating Rules:
             return batch_res
 
         _fast_read_actions = {
-            "answer_directly", "get_agenda", "get_spend_summary", "get_health_summary",
+            "answer_directly", "get_agenda", "get_spend_summary", "get_llm_cost", "get_health_summary",
             "query_whatsapp_notifications", "create_reminder",
             "schedule_watch_job", "ups_servo_control",
             "get_phone_network_info", "web_search",

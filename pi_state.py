@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -101,6 +102,10 @@ class PiStateDB:
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(usage_ledger)").fetchall()}
         if "audio_minutes" not in cols:
             self._conn.execute("ALTER TABLE usage_ledger ADD COLUMN audio_minutes REAL NOT NULL DEFAULT 0.0")
+        if "cached_tokens" not in cols:
+            self._conn.execute("ALTER TABLE usage_ledger ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0")
+        if "provider" not in cols:
+            self._conn.execute("ALTER TABLE usage_ledger ADD COLUMN provider TEXT NOT NULL DEFAULT ''")
         mem_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(memories)").fetchall()}
         if "category" not in mem_cols:
             self._conn.execute("ALTER TABLE memories ADD COLUMN category TEXT NOT NULL DEFAULT 'fact'")
@@ -115,6 +120,10 @@ class PiStateDB:
     @staticmethod
     def _today() -> str:
         return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _today_ist() -> str:
+        return datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
 
     # === Memories ===
 
@@ -323,6 +332,50 @@ class PiStateDB:
 
     # === Usage Ledger & Daily Budget ===
 
+    USD_INR_RATE = float(os.getenv("USD_INR_RATE", "92.78"))
+
+    # USD per 1M tokens: (cache_hit_input, cache_miss_input, output)
+    _DEEPSEEK_PRICING = {
+        "flash": {"off_peak": (0.003, 0.15, 0.60), "peak": (0.006, 0.30, 1.20)},
+        "pro": {"off_peak": (0.022, 0.66, 1.98), "peak": (0.044, 1.32, 3.96)},
+    }
+
+    @staticmethod
+    def _is_deepseek_peak(ts_utc: datetime | None = None) -> bool:
+        t = ts_utc or datetime.now(timezone.utc)
+        if t.weekday() >= 5:
+            return False
+        return (1 <= t.hour < 4) or (6 <= t.hour < 10)
+
+    def _estimate_cost_inr(
+        self,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        cached_tokens: int = 0,
+        audio_minutes: float = 0.0,
+    ) -> float:
+        lowered = (model or "").lower()
+        if "deepseek" in lowered:
+            tier = "pro" if "pro" in lowered else "flash"
+            window = "peak" if self._is_deepseek_peak() else "off_peak"
+            hit_rate, miss_rate, out_rate = self._DEEPSEEK_PRICING[tier][window]
+            hit = max(0, min(int(cached_tokens), int(input_tokens)))
+            miss = max(0, int(input_tokens) - hit)
+            usd = (
+                (hit / 1_000_000.0) * hit_rate
+                + (miss / 1_000_000.0) * miss_rate
+                + (max(0, int(output_tokens)) / 1_000_000.0) * out_rate
+            )
+            return usd * self.USD_INR_RATE
+        if "live" in lowered:
+            return max(0.0, audio_minutes) * 0.45 + (max(0, input_tokens) / 1_000_000.0) * 60.0 + (
+                max(0, output_tokens) / 1_000_000.0
+            ) * 250.0
+        if "lite" in lowered:
+            return (max(0, input_tokens) / 1_000_000.0) * 8.0 + (max(0, output_tokens) / 1_000_000.0) * 30.0
+        return (max(0, input_tokens) / 1_000_000.0) * 25.0 + (max(0, output_tokens) / 1_000_000.0) * 100.0
+
     def record_usage(
         self,
         model: str,
@@ -330,24 +383,21 @@ class PiStateDB:
         output_tokens: int,
         source: str = "",
         audio_minutes: float = 0.0,
+        cached_tokens: int = 0,
+        provider: str = "",
     ) -> float:
-        lowered = model.lower()
-        if "live" in lowered:
-            cost = max(0.0, audio_minutes) * 0.45 + (max(0, input_tokens) / 1_000_000.0) * 60.0 + (
-                max(0, output_tokens) / 1_000_000.0
-            ) * 250.0
-        elif "lite" in lowered:
-            cost = (max(0, input_tokens) / 1_000_000.0) * 8.0 + (max(0, output_tokens) / 1_000_000.0) * 30.0
-        else:
-            cost = (max(0, input_tokens) / 1_000_000.0) * 25.0 + (max(0, output_tokens) / 1_000_000.0) * 100.0
-
+        cost = self._estimate_cost_inr(model, input_tokens, output_tokens, cached_tokens, audio_minutes)
+        if not provider:
+            lowered = (model or "").lower()
+            provider = "deepseek" if "deepseek" in lowered else ("gemini" if "gemini" in lowered else "")
         self._conn.execute(
             """
-            INSERT INTO usage_ledger (date_key, model, input_tokens, output_tokens, audio_minutes, estimated_inr, source, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO usage_ledger
+                (date_key, model, input_tokens, output_tokens, audio_minutes, estimated_inr, source, created_at, cached_tokens, provider)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                self._today(),
+                self._today_ist(),
                 model,
                 int(input_tokens),
                 int(output_tokens),
@@ -355,10 +405,69 @@ class PiStateDB:
                 cost,
                 source,
                 self._now(),
+                int(cached_tokens),
+                provider,
             ),
         )
         self._conn.commit()
         return cost
+
+    def get_llm_cost_summary(self, period: str = "today") -> dict[str, Any]:
+        period = (period or "today").strip().lower()
+        today_ist = self._today_ist()
+        if period in ("today", "day"):
+            where, args, label = "date_key = ?", (today_ist,), today_ist
+        elif period in ("month", "this_month", "mtd"):
+            where, args, label = "substr(date_key, 1, 7) = ?", (today_ist[:7],), today_ist[:7]
+        elif period in ("week", "7d"):
+            start = (datetime.now(timezone(timedelta(hours=5, minutes=30))) - timedelta(days=6)).strftime("%Y-%m-%d")
+            where, args, label = "date_key >= ?", (start,), f"{start}..{today_ist}"
+        else:
+            where, args, label = "date_key = ?", (period,), period
+
+        rows = self._conn.execute(
+            f"""
+            SELECT model, provider, source,
+                   SUM(input_tokens) AS input_tokens,
+                   SUM(output_tokens) AS output_tokens,
+                   SUM(cached_tokens) AS cached_tokens,
+                   SUM(estimated_inr) AS inr,
+                   COUNT(*) AS calls
+            FROM usage_ledger WHERE {where}
+            GROUP BY model, provider, source
+            ORDER BY inr DESC
+            """,
+            args,
+        ).fetchall()
+        by_model = [dict(r) for r in rows]
+        total_inr = sum(float(r["inr"] or 0.0) for r in by_model)
+        total_in = sum(int(r["input_tokens"] or 0) for r in by_model)
+        total_out = sum(int(r["output_tokens"] or 0) for r in by_model)
+        total_cached = sum(int(r["cached_tokens"] or 0) for r in by_model)
+        total_calls = sum(int(r["calls"] or 0) for r in by_model)
+
+        by_day = []
+        if period in ("month", "this_month", "mtd", "week", "7d"):
+            day_rows = self._conn.execute(
+                f"SELECT date_key, SUM(estimated_inr) AS inr, COUNT(*) AS calls FROM usage_ledger WHERE {where} GROUP BY date_key ORDER BY date_key DESC",
+                args,
+            ).fetchall()
+            by_day = [dict(r) for r in day_rows]
+
+        return {
+            "source_table": "usage_ledger",
+            "period": label,
+            "as_of_ist": datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M"),
+            "total_inr": round(total_inr, 4),
+            "total_usd": round(total_inr / self.USD_INR_RATE, 6) if self.USD_INR_RATE else 0.0,
+            "usd_inr_rate": self.USD_INR_RATE,
+            "input_tokens": total_in,
+            "output_tokens": total_out,
+            "cached_tokens": total_cached,
+            "calls": total_calls,
+            "by_model": by_model,
+            "by_day": by_day,
+        }
 
     def record_live_minutes(self, model: str, minutes: float, source: str = "pi_live") -> float:
         return self.record_usage(model, 0, 0, source=source, audio_minutes=minutes)
@@ -366,7 +475,7 @@ class PiStateDB:
     def get_daily_spend_inr(self) -> float:
         row = self._conn.execute(
             "SELECT COALESCE(SUM(estimated_inr), 0.0) AS total FROM usage_ledger WHERE date_key = ?",
-            (self._today(),),
+            (self._today_ist(),),
         ).fetchone()
         return float(row["total"]) if row else 0.0
 
