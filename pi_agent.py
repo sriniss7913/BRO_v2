@@ -743,7 +743,52 @@ class BroPiAgent:
             parts.append(f"Legacy Memories:\n{mem_lines}")
         if skill_lines:
             parts.append(f"Matched Procedural Skills (execute matching command directly via run_pi_command / delegate_to_pc):\n{skill_lines}")
+        always_block = self._always_on_skills_block()
+        if always_block:
+            parts.append(always_block)
         return "\n\n".join(parts).strip()
+
+    def _always_on_skills_block(self) -> str:
+        """Load brain/skills/*.md marked `always_on: true` and return their digest for every turn."""
+        try:
+            from pathlib import Path as _Path
+            skills_dir = _Path(self.brain.brain_dir) / "skills"
+            if not skills_dir.is_dir():
+                return ""
+            blocks: list[str] = []
+            for md in sorted(skills_dir.glob("*.md")):
+                try:
+                    text = md.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if not text.startswith("---"):
+                    continue
+                parts_fm = text.split("---", 2)
+                if len(parts_fm) < 3:
+                    continue
+                fm, body = parts_fm[1], parts_fm[2]
+                if not any(
+                    line.strip().lower() in ("always_on: true", "always_on: yes", "always_on: 1")
+                    for line in fm.splitlines()
+                ):
+                    continue
+                name = md.stem
+                for line in fm.splitlines():
+                    if line.strip().lower().startswith("name:"):
+                        name = line.split(":", 1)[1].strip() or name
+                        break
+                digest = ""
+                marker = "## Always-on digest"
+                if marker in body:
+                    digest = body.split(marker, 1)[1].strip()
+                else:
+                    digest = body.strip()[:1500]
+                if digest:
+                    blocks.append(f"Always-On Skill `{name}` (apply to every reply):\n{digest}")
+            return "\n\n".join(blocks)
+        except Exception:
+            logger.debug("always-on skills block failed", exc_info=True)
+            return ""
 
     async def emit_live_step(
         self,

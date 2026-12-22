@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-22T17:35:47.684545+00:00",
+  "version": "2026-12-22T17:37:43.117116+00:00",
   "files": {
     "file_registry.json": {
       "sha256": "7afc84203d722c11b793f363fe1d9166902f22ea7244b8c3a21d635bf38ae8b0",
@@ -37,9 +37,9 @@
       "updated_at": "2026-12-22T12:24:21.981660+00:00"
     },
     "skills/auto_failure_run_pi_command.md": {
-      "sha256": "afb85be305bd6edc4c3787172c89d13e6c44301bf1f9b8c7646779c1a255dc5a",
-      "size_bytes": 831,
-      "updated_at": "2026-12-22T17:35:26.618227+00:00"
+      "sha256": "d5209ec5c3a297e1ba8dcc0262679ef0171992bdfda8b62c1555b94bec314432",
+      "size_bytes": 893,
+      "updated_at": "2026-12-22T17:37:43.099053+00:00"
     },
     "skills/auto_failure_schedule_watch_job.md": {
       "sha256": "8c789f0a8e4266e8c1466f7089f8a3d2d03cbb307bf9c20a3b2214b10ad070a2",
@@ -52,9 +52,9 @@
       "updated_at": "2026-12-22T13:02:51.284951+00:00"
     },
     "skills/humanizer.md": {
-      "sha256": "7a218845f02d696e5752863bd6b04a52fdc298694f52a2122b132acacec9e4ed",
-      "size_bytes": 21867,
-      "updated_at": "2026-12-22T17:35:34.586042+00:00"
+      "sha256": "f3401c158f78310c3c0d9a497d1915eb9c3a6ef61aef327239ef92df2f2bc561",
+      "size_bytes": 23331,
+      "updated_at": "2026-12-22T17:37:24.187493+00:00"
     },
     "skills/image_vision_read.md": {
       "sha256": "bcf104c9773009345bd3730346efa72c787442397d6b08c57c55278ed3376431",

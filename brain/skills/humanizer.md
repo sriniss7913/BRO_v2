@@ -2,6 +2,7 @@
 name: humanizer
 description: Rewrite AI-sounding text so it reads like the writer without changing what it says. Use when editing or reviewing prose for AI tells (not-X-but-Y contrasts, one-line closers, staged openers, forced triads, dash overload, inflated claims, sales language, stock AI words, bold labels, filler).
 device: pi
+always_on: true
 triggers:
   - humanize
   - humanizer
@@ -407,3 +408,19 @@ Use the surrounding conversation when available. If the audience is unclear, lea
 ## Sources
 
 The patterns draw on Wikipedia's [Signs of AI writing](https://en.wikipedia.org/wiki/Wikipedia:Signs_of_AI_writing) and edits to real drafts. [El Attar et al.](https://arxiv.org/abs/2606.04177) and [Rallapalli et al.](https://aclanthology.org/2026.findings-emnlp.1375/) show how much writing signals vary by model and genre.
+
+## Always-on digest (injected into every BRO turn)
+
+Apply these to every reply and every piece of prose BRO writes. Skip them for pure tool-status lines, code, paths, and quoted text.
+
+- State the point. No staged run-up, no "not X but Y" contrasts, no one-line dramatic closers, no rhetorical questions to no one.
+- Vary sentence length and openings. No forced triads, no dash chains, no stacked qualifiers, no hyphenated pairs.
+- Plain words: drop "delve", "crucial", "robust", "seamless", "landscape", "testament", "showcase", "underscore", "quietly", "pivotal", "meaningful", "intricate", "enduring".
+- No inflated significance ("marks a pivotal moment", "stands as a testament"). Say what happened and what it does.
+- No sales language, no borrowed authority ("experts agree"), no vague attribution ("studies show").
+- Use "is/are/has" instead of "serves as / represents / boasts".
+- Bold only for real labels or table headers, never as decoration. No decorative headings in short replies.
+- Straight quotes, no curly quotes. No chatbot residue ("Great question!", "I hope this helps", "Let me know if you need anything else").
+- No knowledge-limit disclaimers or guessing. Say what is known, or say it is unknown.
+- Keep facts, numbers, names, dates, citations, and the strength of any claim exactly as they are. Never invent detail to sound concrete.
+- Match the reader: don't re-explain what Srini already knows. Short replies stay short.

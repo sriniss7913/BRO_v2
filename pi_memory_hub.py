@@ -197,6 +197,8 @@ class PiMemoryHub:
                         score += overlap * 3
             if q and r["name"].lower() in q:
                 score += 8
+            if any(str(trig).strip().lower() in ("always", "always_on", "always-on") for trig in triggers):
+                score = max(score, 1000)
             if score > 0 or not q:
                 scored.append(
                     (
