@@ -446,10 +446,14 @@ class BroStateDB:
 
     def list_sessions(self, limit: int = 40) -> list[dict[str, Any]]:
         with self._lock:
-            try:
-                self._conn.execute("ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''")
-            except Exception:
-                pass
+            for col_sql in (
+                "ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE sessions ADD COLUMN category TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    self._conn.execute(col_sql)
+                except Exception:
+                    pass
             rows = self._conn.execute(
                 """
                 SELECT session_id,
@@ -462,15 +466,92 @@ class BroStateDB:
                            NULLIF(rolling_summary, ''),
                            session_id
                        ) AS title,
+                       COALESCE(category, '') AS category,
                        rolling_summary,
                        updated_at
                 FROM sessions
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,
-                (max(1, min(limit, 100)),),
+                (max(1, min(int(limit), 100)),),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def rename_session(self, session_id: str, title: str, category: str = "") -> dict[str, Any]:
+        sid = (session_id or "").strip()
+        clean_title = " ".join((title or "").split())[:80]
+        clean_cat = " ".join((category or "").split())[:24]
+        if not sid or not clean_title:
+            return {"ok": False, "error": "session_id and title are required"}
+        now = _utc_now()
+        with self._lock:
+            for col_sql in (
+                "ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE sessions ADD COLUMN category TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    self._conn.execute(col_sql)
+                except Exception:
+                    pass
+            self._conn.execute(
+                "INSERT OR IGNORE INTO sessions(session_id, rolling_summary, created_at, updated_at) VALUES (?, '', ?, ?)",
+                (sid, now, now),
+            )
+            if clean_cat:
+                self._conn.execute(
+                    "UPDATE sessions SET title = ?, category = ?, updated_at = ? WHERE session_id = ?",
+                    (clean_title, clean_cat, now, sid),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE sessions SET title = ?, updated_at = ? WHERE session_id = ?",
+                    (clean_title, now, sid),
+                )
+            self._conn.commit()
+        return {"ok": True, "session_id": sid, "title": clean_title, "category": clean_cat}
+
+    def auto_title_session(self, session_id: str, user_msg: str, assistant_msg: str = "") -> None:
+        """Auto-generate a `Category • Short Summary` title if session has no custom title yet."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return
+        with self._lock:
+            for col_sql in (
+                "ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE sessions ADD COLUMN category TEXT NOT NULL DEFAULT ''",
+            ):
+                try:
+                    self._conn.execute(col_sql)
+                except Exception:
+                    pass
+            row = self._conn.execute("SELECT title FROM sessions WHERE session_id = ?", (sid,)).fetchone()
+            if row and (row["title"] or "").strip():
+                return
+        blob = f"{user_msg} {assistant_msg[:400]}".lower()
+        if any(k in blob for k in ("karishya", "batch", "tsc", "commit", "git", "branch", "orchestrator", "bug", "error", "api", "code", "deploy")):
+            cat = "Dev"
+        elif any(k in blob for k in ("spend", "expense", "upi", "bank", "rs", "inr", "salary", "payment", "budget")):
+            cat = "Finance"
+        elif any(k in blob for k in ("reminder", "agenda", "plan", "meeting", "schedule", "tomorrow", "calendar")):
+            cat = "PA"
+        elif any(k in blob for k in ("steps", "sleep", "health", "weight", "heart", "walk", "workout")):
+            cat = "Health"
+        elif any(k in blob for k in ("file", "pdf", "download", "folder", "photo", "gallery", "pan card", "screenshot")):
+            cat = "Files"
+        elif any(k in blob for k in ("whatsapp", "notification", "adb", "s24", "phone", "call")):
+            cat = "Phone"
+        elif any(k in blob for k in ("ups", "pc", "laptop", "stark", "srini")):
+            cat = "PC"
+        else:
+            cat = "Chat"
+        import re as _re
+        clean_src = (assistant_msg if assistant_msg and len(assistant_msg) < 120 else user_msg) or user_msg
+        clean_src = _re.sub(r"[*_`#\[\](){}<>]", " ", clean_src)
+        stop = {"the", "a", "an", "is", "are", "was", "were", "in", "on", "at", "to", "for", "of", "and", "or", "can", "you", "me", "my", "please", "check", "tell", "give", "ok", "yes", "no", "i", "it", "this", "that"}
+        words = [w for w in clean_src.split() if len(w) > 1 and w.lower() not in stop][:4]
+        summary = " ".join(words).strip()[:42] or "General Chat"
+        title = f"{cat} • {summary}"
+        self.rename_session(sid, title, category=cat)
 
     def delete_session(self, session_id: str) -> dict[str, Any]:
         sid = (session_id or "").strip()

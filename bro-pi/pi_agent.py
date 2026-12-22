@@ -1899,10 +1899,24 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
+        active_prov = agent.bro_db.get_llm_provider() or "gemini"
+        nv_m = ""
+        if active_prov in ("nvidia", "nimotron"):
+            try:
+                _, nv_m = agent.bro_db.get_nvidia_config()
+            except Exception:
+                nv_m = ""
+        active_mod = (
+            "deepseek-4-1-flash-1214" if active_prov == "deepseek"
+            else (nv_m or "nvidia") if active_prov in ("nvidia", "nimotron")
+            else agent.config.gemini_model
+        )
         return {
             "status": "ok",
             "service": "bro-pi-primary",
             "model": agent.config.gemini_model,
+            "active_provider": active_prov,
+            "active_model": active_mod,
             "daily_spend_inr": round(agent.state.get_daily_spend_inr(), 4),
             "daily_budget_inr": agent.config.daily_budget_inr,
             "allowed_roots": [str(r) for r in agent.config.allowed_roots],
@@ -2329,6 +2343,48 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
     @app.get("/sessions")
     async def get_sessions(limit: int = 40, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
         return {"ok": True, "sessions": agent.bro_db.list_sessions(limit=limit)}
+
+    @app.post("/sessions/{session_id}/rename")
+    async def rename_session_route(session_id: str, request: Request, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        body = await request.json()
+        return agent.bro_db.rename_session(
+            session_id=session_id,
+            title=str(body.get("title") or ""),
+            category=str(body.get("category") or ""),
+        )
+
+    @app.get("/batches")
+    async def list_batches_route(limit: int = 10, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        rows = agent.bro_db.list_batch_jobs(limit=limit)
+        detailed = []
+        for r in rows:
+            if r.get("status") == "running":
+                full = agent.bro_db.get_batch_job(r["batch_id"])
+                if full:
+                    r = {
+                        **r,
+                        "summary": full.get("summary", ""),
+                        "items": [
+                            {"seq": i["seq"], "title": i["title"], "status": i["status"], "error": i["error"]}
+                            for i in (full.get("items") or [])
+                        ],
+                    }
+            detailed.append(r)
+        return {"ok": True, "batches": detailed}
+
+    @app.post("/batches/{batch_id}/stop")
+    async def stop_batch_route(batch_id: str, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        job = agent.bro_db.stop_batch_job(batch_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Batch job not found")
+        pid = int(job.get("pid") or 0)
+        if pid > 0:
+            try:
+                import signal as _sig
+                os.kill(pid, _sig.SIGTERM)
+            except Exception:
+                pass
+        return {"ok": True, "batch_id": batch_id, "status": "stopped"}
 
     @app.delete("/sessions/{session_id}")
     async def delete_session_route(session_id: str, _auth: None = Depends(_verify_token)) -> dict[str, Any]:

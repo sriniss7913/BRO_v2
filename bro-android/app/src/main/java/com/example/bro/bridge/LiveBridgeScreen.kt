@@ -48,6 +48,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
@@ -1443,6 +1444,7 @@ fun LiveBridgeScreen(
         }
 
         // Cross-device conversation feed (Gemini-style)
+        val uniqueTurns = remember(turns) { turns.distinctBy { it.turnId } }
         LazyColumn(
             state = listState,
             modifier = Modifier
@@ -1451,7 +1453,14 @@ fun LiveBridgeScreen(
                 .padding(horizontal = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            items(turns.distinctBy { it.turnId }, key = { it.turnId }) { turn ->
+            itemsIndexed(uniqueTurns, key = { _, t -> t.turnId }) { idx, turn ->
+                val curDate = remember(turn.createdAtMs) { formatChatDateLabel(turn.createdAtMs) }
+                val prevDate = remember(idx, uniqueTurns) {
+                    if (idx > 0) formatChatDateLabel(uniqueTurns[idx - 1].createdAtMs) else ""
+                }
+                if (curDate.isNotBlank() && curDate != prevDate) {
+                    DateDividerPill(label = curDate)
+                }
                 val isUser = turn.role == "user"
                 val nodeBadge = when (turn.sourceAgent) {
                     "pc_worker" -> "PC"
@@ -1540,6 +1549,17 @@ fun LiveBridgeScreen(
                                         onStatusMessage = { msg -> statusBanner = msg }
                                     )
                                 }
+                                val timeTxt = remember(turn.createdAtMs) { formatChatTime(turn.createdAtMs) }
+                                if (timeTxt.isNotBlank()) {
+                                    Text(
+                                        text = timeTxt,
+                                        color = if (isUser) Color(0x99FFFFFF) else JarvisTextSecondary,
+                                        fontSize = 9.sp,
+                                        modifier = Modifier
+                                            .align(Alignment.End)
+                                            .padding(top = 2.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1548,9 +1568,9 @@ fun LiveBridgeScreen(
             val hasApprovalStep = wsLiveSteps.any { it.status == "awaiting_approval" }
             if (isBusy || phoneTaskRunning || hasApprovalStep) {
                 item(key = "__gemini_thinking__") {
-                    var detailsExpanded by remember { mutableStateOf(true) }
-                    LaunchedEffect(hasApprovalStep, wsLiveSteps.size) {
-                        if (hasApprovalStep || wsLiveSteps.isNotEmpty()) detailsExpanded = true
+                    var detailsExpanded by remember { mutableStateOf(false) }
+                    LaunchedEffect(hasApprovalStep) {
+                        if (hasApprovalStep) detailsExpanded = true
                     }
                     val pulse = rememberInfiniteTransition(label = "bro_thinking")
                     val alpha by pulse.animateFloat(
@@ -2018,8 +2038,24 @@ fun LiveBridgeScreen(
         }
         }
 
+        val activeOrbDevices = remember(wsLiveSteps, phoneTaskRunning, isBusy) {
+            val devs = mutableSetOf("PI", "PHONE")
+            val lastDev = wsLiveSteps.lastOrNull()?.device?.uppercase().orEmpty()
+            if (lastDev.contains("PC")) devs.add("PC")
+            if (lastDev.contains("LAP")) devs.add("LAP")
+            devs
+        }
+        val orbStatusText = remember(orbPhase, wsLiveSteps) {
+            if (orbPhase == OrbPhase.THINKING) {
+                wsLiveSteps.lastOrNull()?.title?.take(38).orEmpty()
+            } else {
+                ""
+            }
+        }
         JarvisOrbOverlay(
             phase = orbPhase,
+            activeDevices = activeOrbDevices,
+            statusText = orbStatusText,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 116.dp)

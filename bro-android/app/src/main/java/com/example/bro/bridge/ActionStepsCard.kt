@@ -53,7 +53,7 @@ fun ActionStepsCard(
     modifier: Modifier = Modifier
 ) {
     if (steps.isEmpty()) return
-    var expanded by remember { mutableStateOf(true) }
+    var expanded by remember { mutableStateOf(false) }
     val pendingApproval = steps.lastOrNull { it.status == "awaiting_approval" }
 
     Card(

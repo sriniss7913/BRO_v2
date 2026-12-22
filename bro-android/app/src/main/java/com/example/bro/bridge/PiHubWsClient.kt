@@ -45,7 +45,8 @@ data class SessionSummary(
     val sessionId: String,
     val title: String = "",
     val rollingSummary: String,
-    val updatedAt: String
+    val updatedAt: String,
+    val category: String = ""
 )
 
 /**
@@ -525,7 +526,8 @@ class PiHubWsClient(
                                 sessionId = o.optString("session_id", ""),
                                 title = o.optString("title", ""),
                                 rollingSummary = o.optString("rolling_summary", ""),
-                                updatedAt = o.optString("updated_at", "")
+                                updatedAt = o.optString("updated_at", ""),
+                                category = o.optString("category", "")
                             )
                         )
                     }
@@ -542,6 +544,121 @@ class PiHubWsClient(
             .url("$baseUrl/sessions/${android.net.Uri.encode(sessionId)}")
             .header("Authorization", "Bearer $token")
             .delete()
+            .build()
+        runCatching {
+            client.newCall(req).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
+    }
+
+    suspend fun renameSession(sessionId: String, title: String, category: String = ""): Boolean = withContext(Dispatchers.IO) {
+        val token = config.pcAgentToken
+        val baseUrl = config.piUrl.trimEnd('/')
+        if (token.isBlank() || baseUrl.isBlank() || sessionId.isBlank() || title.isBlank()) return@withContext false
+        val body = JSONObject().put("title", title.trim())
+        if (category.isNotBlank()) body.put("category", category.trim())
+        val req = Request.Builder()
+            .url("$baseUrl/sessions/${android.net.Uri.encode(sessionId)}/rename")
+            .header("Authorization", "Bearer $token")
+            .post(body.toString().toRequestBody(jsonMedia))
+            .build()
+        runCatching {
+            client.newCall(req).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
+    }
+
+    suspend fun fetchBatches(limit: Int = 5): List<BatchJobInfo> = withContext(Dispatchers.IO) {
+        val token = config.pcAgentToken
+        val baseUrl = config.piUrl.trimEnd('/')
+        if (token.isBlank() || baseUrl.isBlank()) return@withContext emptyList()
+        val req = Request.Builder()
+            .url("$baseUrl/batches?limit=$limit")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext emptyList()
+                val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("batches") ?: JSONArray()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val itemsArr = o.optJSONArray("items") ?: JSONArray()
+                        val itemsList = buildList {
+                            for (j in 0 until itemsArr.length()) {
+                                val it = itemsArr.optJSONObject(j) ?: continue
+                                add(
+                                    BatchItemInfo(
+                                        seq = it.optInt("seq", j + 1),
+                                        title = it.optString("title", ""),
+                                        status = it.optString("status", "pending"),
+                                        error = it.optString("error", "")
+                                    )
+                                )
+                            }
+                        }
+                        add(
+                            BatchJobInfo(
+                                batchId = o.optString("batch_id", ""),
+                                title = o.optString("title", "Batch Job"),
+                                status = o.optString("status", "running"),
+                                totalItems = o.optInt("total_items", 0),
+                                doneItems = o.optInt("done_items", 0),
+                                failedItems = o.optInt("failed_items", 0),
+                                summary = o.optString("summary", ""),
+                                items = itemsList
+                            )
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun stopBatch(batchId: String): Boolean = withContext(Dispatchers.IO) {
+        val token = config.pcAgentToken
+        val baseUrl = config.piUrl.trimEnd('/')
+        if (token.isBlank() || baseUrl.isBlank() || batchId.isBlank()) return@withContext false
+        val req = Request.Builder()
+            .url("$baseUrl/batches/${android.net.Uri.encode(batchId)}/stop")
+            .header("Authorization", "Bearer $token")
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        runCatching {
+            client.newCall(req).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
+    }
+
+    suspend fun fetchHealthSnapshot(): PiHealthSnapshot = withContext(Dispatchers.IO) {
+        val baseUrl = config.piUrl.trimEnd('/')
+        if (baseUrl.isBlank()) return@withContext PiHealthSnapshot()
+        val req = Request.Builder().url("$baseUrl/health").get().build()
+        runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext PiHealthSnapshot()
+                val o = JSONObject(resp.body?.string().orEmpty())
+                val wsObj = o.optJSONObject("ws_connected")
+                val pcOnline = (wsObj?.optInt("pc", 0) ?: 0) > 0 ||
+                    o.optString("pc_state", "").equals("ONLINE", ignoreCase = true)
+                val lapOnline = (wsObj?.optInt("laptop", 0) ?: 0) > 0
+                PiHealthSnapshot(
+                    piOnline = o.optString("status") == "ok",
+                    pcOnline = pcOnline,
+                    lapOnline = lapOnline,
+                    activeProvider = o.optString("active_provider", "gemini"),
+                    activeModel = o.optString("active_model", o.optString("model", ""))
+                )
+            }
+        }.getOrDefault(PiHealthSnapshot())
+    }
+
+    suspend fun switchModelProvider(provider: String): Boolean = withContext(Dispatchers.IO) {
+        val token = config.pcAgentToken
+        val baseUrl = config.piUrl.trimEnd('/')
+        if (token.isBlank() || baseUrl.isBlank()) return@withContext false
+        val req = Request.Builder()
+            .url("$baseUrl/config/model")
+            .header("Authorization", "Bearer $token")
+            .post(JSONObject().put("llm_provider", provider).toString().toRequestBody(jsonMedia))
             .build()
         runCatching {
             client.newCall(req).execute().use { it.isSuccessful }

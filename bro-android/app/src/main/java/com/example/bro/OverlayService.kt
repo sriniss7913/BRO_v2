@@ -51,6 +51,8 @@ class OverlayService : Service() {
 
     private var isListening = false
     private var isProcessing = false
+    private var isDockedFlat = false
+    private var dockedOnRight = false
     private var tapCount = 0
 
     private val singleTapRunnable = Runnable {
@@ -255,7 +257,34 @@ class OverlayService : Service() {
         icon.scaleY = if (active) 1.12f else 1.0f
     }
 
+    private fun applyDockVisual(flat: Boolean, onRight: Boolean) {
+        isDockedFlat = flat
+        dockedOnRight = onRight
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels
+        if (flat) {
+            bubble.scaleX = 0.48f
+            bubble.scaleY = 1.15f
+            bubble.alpha = 0.62f
+            bubbleParams.x = if (onRight) screenW - (bubble.width / 2) else -(bubble.width / 3)
+        } else {
+            bubble.scaleX = 1.0f
+            bubble.scaleY = 1.0f
+            bubble.alpha = 1.0f
+            if (onRight) {
+                bubbleParams.x = (screenW - bubble.width - (8 * dm.density).toInt()).coerceAtLeast(0)
+            } else {
+                bubbleParams.x = (8 * dm.density).toInt()
+            }
+        }
+        runCatching { windowManager.updateViewLayout(bubble, bubbleParams) }
+    }
+
     private fun onSingleTapBubble() {
+        if (isDockedFlat) {
+            applyDockVisual(flat = false, onRight = dockedOnRight)
+            return
+        }
         if (com.example.bro.bridge.BroLiveService.isRunning.value) {
             com.example.bro.bridge.BroLiveService.stop(this)
             setBubbleActiveVisual(false)
@@ -394,6 +423,17 @@ class OverlayService : Service() {
                         if (shouldClose) {
                             stopSelf()
                             return true
+                        }
+                        if (moved && event.action == MotionEvent.ACTION_UP) {
+                            val dm = resources.displayMetrics
+                            val edgeThreshold = (52 * dm.density).toInt()
+                            val nearLeft = event.rawX < edgeThreshold
+                            val nearRight = event.rawX > (dm.widthPixels - edgeThreshold)
+                            if (nearLeft || nearRight) {
+                                applyDockVisual(flat = true, onRight = nearRight)
+                            } else if (isDockedFlat) {
+                                applyDockVisual(flat = false, onRight = event.rawX > dm.widthPixels / 2f)
+                            }
                         }
                         if (!moved && event.action == MotionEvent.ACTION_UP) {
                             tapCount += 1

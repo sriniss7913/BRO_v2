@@ -101,12 +101,28 @@ fun ChatScreen(
     var activeSessionId by remember { mutableStateOf(config.sessionId) }
     var sessions by remember { mutableStateOf<List<SessionSummary>>(emptyList()) }
     var searchQuery by remember { mutableStateOf("") }
+    var selectedCategory by remember { mutableStateOf("All") }
+    var renamingSession by remember { mutableStateOf<SessionSummary?>(null) }
+    var healthSnap by remember { mutableStateOf(PiHealthSnapshot()) }
+    var activeBatch by remember { mutableStateOf<BatchJobInfo?>(null) }
     var showLogsDialog by remember { mutableStateOf(false) }
 
     fun refreshSessionsAndBrain() {
         scope.launch {
             brainSync.syncFromPi()
             sessions = wsClient.fetchSessions()
+            healthSnap = wsClient.fetchHealthSnapshot()
+            val batches = wsClient.fetchBatches(limit = 3)
+            activeBatch = batches.firstOrNull { it.status == "running" }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            healthSnap = wsClient.fetchHealthSnapshot()
+            val batches = wsClient.fetchBatches(limit = 3)
+            activeBatch = batches.firstOrNull { it.status == "running" }
+            kotlinx.coroutines.delay(if (activeBatch != null) 10_000L else 30_000L)
         }
     }
 
@@ -147,7 +163,13 @@ fun ChatScreen(
     }
 
     DisposableEffect(Unit) {
-        onDispose { /* KeepAliveService maintains the WebSocket connection */ }
+        onDispose {
+            EdgeGlowOverlay.setActive(context, false)
+        }
+    }
+
+    LaunchedEffect(phoneTaskRunning) {
+        EdgeGlowOverlay.setActive(context, phoneTaskRunning, EdgeGlowOverlay.Mode.GOLD_RED)
     }
 
     ModalNavigationDrawer(
@@ -206,18 +228,47 @@ fun ChatScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        listOf("All", "Dev", "PA", "Finance", "Health", "Files").forEach { cat ->
+                            val sel = selectedCategory == cat
+                            Surface(
+                                color = if (sel) JarvisCyan else Color(0xFF142038),
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.clickable { selectedCategory = cat }
+                            ) {
+                                Text(
+                                    text = cat,
+                                    color = if (sel) Color.Black else JarvisTextSecondary,
+                                    fontSize = 10.sp,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
                     HorizontalDivider(color = Color(0x2200E5FF))
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    val filtered = remember(sessions, searchQuery, activeSessionId) {
+                    val filtered = remember(sessions, searchQuery, selectedCategory, activeSessionId) {
                         val base = if (sessions.any { it.sessionId == activeSessionId }) sessions
                         else listOf(SessionSummary(activeSessionId, "New Chat", "", "")) + sessions
-                        if (searchQuery.isBlank()) base
-                        else base.filter {
-                            it.title.contains(searchQuery, ignoreCase = true) ||
-                                it.sessionId.contains(searchQuery, ignoreCase = true) ||
-                                it.rollingSummary.contains(searchQuery, ignoreCase = true)
+                        base.filter { s ->
+                            val catOk = selectedCategory == "All" ||
+                                s.category.equals(selectedCategory, ignoreCase = true) ||
+                                s.title.startsWith("$selectedCategory ", ignoreCase = true)
+                            val qOk = searchQuery.isBlank() ||
+                                s.title.contains(searchQuery, ignoreCase = true) ||
+                                s.sessionId.contains(searchQuery, ignoreCase = true) ||
+                                s.rollingSummary.contains(searchQuery, ignoreCase = true)
+                            catOk && qOk
                         }
                     }
 
@@ -275,6 +326,12 @@ fun ChatScreen(
                                         }
                                     }
                                     TextButton(
+                                        onClick = { renamingSession = sess },
+                                        modifier = Modifier.width(30.dp)
+                                    ) {
+                                        Text("✎", color = JarvisCyan, fontSize = 13.sp)
+                                    }
+                                    TextButton(
                                         onClick = {
                                             scope.launch {
                                                 wsClient.deleteSession(sess.sessionId)
@@ -312,6 +369,35 @@ fun ChatScreen(
         modifier = modifier
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
+            DeviceStatusPillsRow(
+                piOnline = healthSnap.piOnline,
+                wsConnected = wsConnected,
+                pcOnline = healthSnap.pcOnline,
+                lapOnline = healthSnap.lapOnline,
+                activeProvider = healthSnap.activeProvider,
+                onReconnectWs = { wsClient.connect() },
+                onSwitchModel = {
+                    val order = listOf("deepseek", "gemini", "nvidia")
+                    val curIdx = order.indexOf(healthSnap.activeProvider.lowercase())
+                    val nextProv = order[(curIdx + 1) % order.size]
+                    scope.launch {
+                        if (wsClient.switchModelProvider(nextProv)) {
+                            healthSnap = healthSnap.copy(activeProvider = nextProv)
+                        }
+                    }
+                }
+            )
+            activeBatch?.let { batch ->
+                BatchProgressBanner(
+                    batch = batch,
+                    onStop = { bid ->
+                        scope.launch {
+                            wsClient.stopBatch(bid)
+                            activeBatch = wsClient.fetchBatches(limit = 3).firstOrNull { it.status == "running" }
+                        }
+                    }
+                )
+            }
             if (activeReminderBanner != null) {
                 val rem = activeReminderBanner!!
                 Surface(
@@ -399,6 +485,22 @@ fun ChatScreen(
         LogsDrawerDialog(
             wsClient = wsClient,
             onDismiss = { showLogsDialog = false }
+        )
+    }
+
+    renamingSession?.let { target ->
+        SessionRenameDialog(
+            currentTitle = target.title.ifBlank { target.sessionId },
+            onDismiss = { renamingSession = null },
+            onConfirm = { newTitle ->
+                val sid = target.sessionId
+                renamingSession = null
+                scope.launch {
+                    if (wsClient.renameSession(sid, newTitle)) {
+                        sessions = wsClient.fetchSessions()
+                    }
+                }
+            }
         )
     }
 }

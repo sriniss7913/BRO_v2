@@ -1527,6 +1527,28 @@ Operating Rules:
                 for r in step_results.values()
             )
 
+        current_status = ["Analyzing your request now"]
+        _hb_stop = asyncio.Event()
+
+        async def _status_heartbeat() -> None:
+            while not _hb_stop.is_set():
+                try:
+                    await asyncio.wait_for(_hb_stop.wait(), timeout=45.0)
+                    return
+                except asyncio.TimeoutError:
+                    try:
+                        await self.agent.emit_live_step(
+                            session_id,
+                            current_status[0],
+                            status="running",
+                            detail="Still working (45s update)",
+                            job_id=f"{turn_id}:hb",
+                        )
+                    except Exception:
+                        pass
+
+        _hb_task = asyncio.create_task(_status_heartbeat())
+
         for round_idx in range(max_steps):
             kwargs: dict[str, Any] = {
                 "model": llm_wrapper.MODEL_ID,
@@ -1615,8 +1637,38 @@ Operating Rules:
                 arg_preview = ", ".join(f"{k}={str(v)[:40]}" for k, v in (targs or {}).items())[:120]
                 step_detail = f"{rc_snippet} ({arg_preview})" if rc_snippet and arg_preview else (rc_snippet or arg_preview)
                 step_job_id = f"{turn_id}:{step_seq}"
+                _tool_labels = {
+                    "run_pi_command": "Running Pi shell command",
+                    "run_pi_background": "Starting background Pi command",
+                    "poll_pi_background": "Checking background job log",
+                    "start_batch_job": "Launching checkpointed batch worker",
+                    "get_batch_status": "Checking batch job progress",
+                    "stop_batch_job": "Stopping running batch job",
+                    "get_agenda": "Reading today's agenda plans",
+                    "create_reminder": "Saving new reminder now",
+                    "schedule_watch_job": "Scheduling watch follow-up job",
+                    "get_spend_summary": "Summarizing recent spend records",
+                    "get_health_summary": "Checking daily health stats",
+                    "query_whatsapp_notifications": "Searching WhatsApp notification log",
+                    "search_file_index": "Searching indexed device files",
+                    "read_document": "Reading attached document text",
+                    "analyze_image": "Analyzing image with vision",
+                    "list_phone_files": "Listing Galaxy S24 folder",
+                    "web_search": "Searching the web now",
+                    "ups_servo_control": "Toggling Pi UPS relay",
+                    "get_phone_network_info": "Checking phone network status",
+                    "phone_action": "Controlling Galaxy S24 screen",
+                    "push_file_to_pc": "Sending file to Windows PC",
+                    "pc_edit": "Editing file on Windows PC",
+                    "pc_action": "Running Windows PC action",
+                    "push_file_to_phone": "Sending file to Galaxy S24",
+                    "save_skill": "Saving reusable brain skill",
+                    "manage_user_rule": "Updating persistent user rule",
+                }
+                short_status = _tool_labels.get(tname, f"Executing {tname.replace('_', ' ')}")
+                current_status[0] = short_status
                 try:
-                    await self.agent.emit_live_step(session_id, f"Step {step_seq}: {tname}", status="running", detail=step_detail, job_id=step_job_id)
+                    await self.agent.emit_live_step(session_id, short_status, status="running", detail=step_detail, job_id=step_job_id)
                 except Exception:
                     pass
 
@@ -1734,6 +1786,8 @@ Operating Rules:
                 except Exception as exc:
                     logger.warning("Gemini fallback summary failed: %s", exc)
 
+        _hb_stop.set()
+        _hb_task.cancel()
         if turn_id:
             self._is_watch_followup_turn.pop(turn_id, None)
         cits = self.agent._turn_citations.pop(turn_id, []) if turn_id else []
@@ -1744,6 +1798,10 @@ Operating Rules:
         if final_reply and ("DSML" in final_reply):
             import re as _re
             final_reply = _re.sub(r"<[｜|]DSML[｜|].*$", "", final_reply, flags=_re.DOTALL).strip()
+        try:
+            self.agent.bro_db.auto_title_session(session_id, message, final_reply)
+        except Exception:
+            pass
         return {
             "ok": True,
             "reply": final_reply or self._format_safe_fallback_reply(step_results),
