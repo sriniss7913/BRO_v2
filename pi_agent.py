@@ -2452,6 +2452,10 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
     async def plan_from_notification(req: PlanNotificationRequest, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
         from datetime import datetime, timezone
 
+        _pkg = (req.package_name or "").strip().lower()
+        if any(k in _pkg for k in ("outlook", "teams", "microsoft.office")):
+            return {"ok": True, "skipped": True, "reason": "outlook/teams notifications are not added to agenda/reminders"}
+
         ev_time = datetime.fromtimestamp(req.posted_at_ms / 1000.0, tz=timezone.utc).isoformat() if req.posted_at_ms > 0 else datetime.now(timezone.utc).isoformat()
         plan = agent.bro_db.add_plan(
             title=req.title.strip() or "Notification Event",
