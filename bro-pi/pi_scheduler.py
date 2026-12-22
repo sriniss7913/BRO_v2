@@ -156,6 +156,12 @@ class PiScheduler:
                 id="__bro_evening_wrap__",
                 replace_existing=True,
             )
+        self.scheduler.add_job(
+            self._run_google_sync,
+            trigger=IntervalTrigger(minutes=15),
+            id="__bro_google_sync__",
+            replace_existing=True,
+        )
 
     async def _run_plan_check(self) -> None:
         if self.on_plan_check is not None:
@@ -212,6 +218,25 @@ class PiScheduler:
                 await self.on_evening_wrap()
             except Exception as exc:
                 logger.warning("Evening wrap failed: %s", exc)
+
+    async def _run_google_sync(self) -> None:
+        import asyncio as _aio
+        import subprocess as _sp
+        import sys as _sys
+        from pathlib import Path as _P
+        script = _P(__file__).resolve().parent / "scripts" / "google_sync.py"
+        if not script.exists():
+            return
+        try:
+            await _aio.to_thread(
+                _sp.run,
+                [_sys.executable, str(script)],
+                cwd=str(script.parent.parent),
+                capture_output=True,
+                timeout=120,
+            )
+        except Exception as exc:
+            logger.warning("Google sync failed: %s", exc)
 
     def shutdown(self) -> None:
         if self.scheduler.running:
