@@ -37,6 +37,28 @@ except Exception:  # pragma: no cover
 logger = logging.getLogger(__name__)
 IST = ZoneInfo("Asia/Kolkata")
 
+_THINKING_EFFORTS = ("low", "medium", "high", "off")
+
+
+def get_thinking_effort() -> str:
+    """Read reasoning/thinking effort from bro_state.db config_kv (key='thinking_effort').
+    Allowed: low | medium | high | off. Default: medium."""
+    try:
+        import sqlite3 as _sq
+        _db = Path(__file__).resolve().parent / "bro_state.db"
+        _c = _sq.connect(str(_db), timeout=2.0)
+        try:
+            _r = _c.execute("SELECT value FROM config_kv WHERE key='thinking_effort'").fetchone()
+        finally:
+            _c.close()
+        _v = (_r[0] if _r and _r[0] else "").strip().lower()
+        if _v in _THINKING_EFFORTS:
+            return _v
+    except Exception:
+        pass
+    return "medium"
+
+
 
 class DeviceRegistry:
     """Real-time capability registry for phone_s24, pi_bro, and pc_worker."""
@@ -345,8 +367,8 @@ Required JSON Schema:
             raw = await asyncio.to_thread(
                 self._llm_for_provider(provider).chat_text,
                 [{"role": "user", "content": planner_prompt}],
-                thinking=True,
-                reasoning_effort="low",
+                thinking=(get_thinking_effort() != "off"),
+                reasoning_effort=(None if get_thinking_effort() == "off" else get_thinking_effort()),
                 max_tokens=4096,
                 temperature=0.1,
                 response_format=DeepSeekClient.strict_planner_schema(),
@@ -439,8 +461,8 @@ Required JSON Schema:
                 raw = await asyncio.to_thread(
                     self._llm_for_provider(provider).chat_text,
                     [{"role": "user", "content": replan_prompt}],
-                    thinking=True,
-                    reasoning_effort="low",
+                    thinking=(get_thinking_effort() != "off"),
+                    reasoning_effort=(None if get_thinking_effort() == "off" else get_thinking_effort()),
                     max_tokens=4096,
                     temperature=0.1,
                     response_format=DeepSeekClient.strict_planner_schema(),
@@ -1030,6 +1052,118 @@ Required JSON Schema:
                     "error_code": None,
                 }
 
+            if action == "start_batch_job":
+                title = str(params.get("title") or "Batch Job").strip()[:300]
+                goal = str(params.get("goal") or original_msg or title).strip()[:2000]
+                raw_items = params.get("items")
+                if not isinstance(raw_items, list) or not raw_items:
+                    return {"status": "error", "error_code": "missing_items", "data": "items (non-empty list of {title, command}) is required for start_batch_job."}
+                norm_items: list[dict[str, Any]] = []
+                for idx, it in enumerate(raw_items, 1):
+                    if isinstance(it, dict):
+                        cmd_str = str(it.get("command") or it.get("cmd") or "").strip()
+                        if cmd_str:
+                            norm_items.append({
+                                "title": str(it.get("title") or f"Item {idx}").strip(),
+                                "command": cmd_str,
+                                "verify_cmd": str(it.get("verify_cmd") or "").strip(),
+                            })
+                    elif isinstance(it, str) and it.strip():
+                        norm_items.append({"title": f"Item {idx}", "command": it.strip(), "verify_cmd": ""})
+                if not norm_items:
+                    return {"status": "error", "error_code": "empty_items", "data": "Each item must include a non-empty command."}
+                verify_cmd = str(params.get("verify_cmd") or "").strip()
+                workdir = str(params.get("workdir") or "/home/tony/bro-pi").strip() or "/home/tony/bro-pi"
+                device = str(params.get("device") or "pi").strip() or "pi"
+                batch_id = f"batch_{uuid.uuid4().hex[:8]}"
+                log_path = f"/tmp/bro_{batch_id}.log"
+                self.agent.bro_db.create_batch_job(
+                    batch_id=batch_id,
+                    session_id=session_id,
+                    title=title,
+                    goal=goal,
+                    items=norm_items,
+                    verify_cmd=verify_cmd,
+                    workdir=workdir,
+                    device=device,
+                    log_path=log_path,
+                )
+                worker_py = "/home/tony/bro-pi/scripts/batch_worker.py"
+                if not Path(worker_py).exists():
+                    worker_py = str(Path(__file__).resolve().parent / "scripts" / "batch_worker.py")
+                def _spawn_batch(wp: str, bid: str, lp: str) -> int:
+                    lf = open(lp, "w")
+                    pr = subprocess.Popen(
+                        ["python3", wp, "--batch-id", bid],
+                        cwd="/home/tony/bro-pi" if Path("/home/tony/bro-pi").exists() else str(Path(__file__).resolve().parent),
+                        stdout=lf,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    return pr.pid
+                try:
+                    pid = await asyncio.to_thread(_spawn_batch, worker_py, batch_id, log_path)
+                    self.agent.bro_db.set_batch_job_pid(batch_id, pid)
+                except Exception as exc:
+                    self.agent.bro_db.finish_batch_job(batch_id, "failed", f"Spawn failed: {exc}")
+                    return {"status": "error", "error_code": "batch_spawn_failed", "data": str(exc)}
+                return {
+                    "status": "ok",
+                    "data": {
+                        "batch_id": batch_id,
+                        "pid": pid,
+                        "total_items": len(norm_items),
+                        "log_path": log_path,
+                        "note": "Checkpointed batch worker started in background. User will be notified automatically when all items finish.",
+                    },
+                    "error_code": None,
+                }
+
+            if action == "get_batch_status":
+                bid = str(params.get("batch_id") or "").strip()
+                if not bid:
+                    jobs = self.agent.bro_db.list_batch_jobs(limit=10)
+                    return {"status": "ok", "data": {"recent_batches": jobs}, "error_code": None}
+                job = self.agent.bro_db.get_batch_job(bid)
+                if not job:
+                    return {"status": "error", "error_code": "unknown_batch_id", "data": f"No batch job found with id={bid}"}
+                compact_items = [
+                    {"seq": i["seq"], "title": i["title"], "status": i["status"], "attempts": i["attempts"], "error": i["error"]}
+                    for i in (job.get("items") or [])
+                ]
+                return {
+                    "status": "ok",
+                    "data": {
+                        "batch_id": job["batch_id"],
+                        "title": job["title"],
+                        "status": job["status"],
+                        "total_items": job["total_items"],
+                        "done_items": job["done_items"],
+                        "failed_items": job["failed_items"],
+                        "summary": job["summary"],
+                        "log_path": job["log_path"],
+                        "items": compact_items,
+                    },
+                    "error_code": None,
+                }
+
+            if action == "stop_batch_job":
+                bid = str(params.get("batch_id") or "").strip()
+                if not bid:
+                    return {"status": "error", "error_code": "missing_batch_id", "data": "batch_id is required for stop_batch_job."}
+                job = self.agent.bro_db.stop_batch_job(bid)
+                if not job:
+                    return {"status": "error", "error_code": "unknown_batch_id", "data": f"No batch job found with id={bid}"}
+                pid = int(job.get("pid") or 0)
+                if pid > 0:
+                    try:
+                        import os as _os, signal as _sig
+                        _os.kill(pid, _sig.SIGTERM)
+                    except Exception:
+                        pass
+                return {"status": "ok", "data": {"batch_id": bid, "status": "stopped"}, "error_code": None}
+
             if action == "push_file_to_pc":
                 import base64 as _b64
                 fpath = str(params.get("path") or params.get("source_path") or "").strip()
@@ -1278,6 +1412,31 @@ Required JSON Schema:
             _fn("run_pi_command", "Run a shell/sqlite3/python3 command on tonypi (/home/tony/bro-pi). Use for bro_state.db SQLite queries/updates/deletes, file checks, or Pi tasks.", {"command": {"type": "string"}}, ["command"]),
             _fn("run_pi_background", "Start a long-running Pi command (tsc, build, scan, batch script) detached in the background. Returns bg_id + log_path. Use this instead of run_pi_command when the command may take more than ~30s.", {"command": {"type": "string"}}, ["command"]),
             _fn("poll_pi_background", "Poll a background Pi job started with run_pi_background. Returns running (bool) and log_tail.", {"bg_id": {"type": "string"}}, ["bg_id"]),
+            _fn(
+                "start_batch_job",
+                "Start a SQLite-checkpointed background batch worker for multi-item/multi-file/multi-step tasks (3+ items or >60s). Runs each item sequentially with retries, optional per-item/final verify_cmd, and auto-notifies the user on completion.",
+                {
+                    "title": {"type": "string"},
+                    "goal": {"type": "string"},
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "command": {"type": "string"},
+                                "verify_cmd": {"type": "string"},
+                            },
+                            "required": ["title", "command"],
+                        },
+                    },
+                    "verify_cmd": {"type": "string", "description": "Optional final verification command after all items complete"},
+                    "workdir": {"type": "string", "description": "Working directory for commands (default /home/tony/bro-pi)"},
+                },
+                ["title", "items"],
+            ),
+            _fn("get_batch_status", "Get status, item progress, and summary of a batch job (or omit batch_id to list recent batches).", {"batch_id": {"type": "string"}}),
+            _fn("stop_batch_job", "Stop a running batch job cleanly.", {"batch_id": {"type": "string"}}, ["batch_id"]),
             _fn("get_agenda", "Get agenda/plans from bro_state.db for a given day.", {"day": {"type": "string", "description": "today | tomorrow | YYYY-MM-DD"}}, ["day"]),
             _fn("create_reminder", "Create a reminder in bro_state.db.", {"title": {"type": "string"}, "trigger_time_ist": {"type": "string", "description": "YYYY-MM-DD HH:MM"}, "delay_seconds": {"type": "integer"}}, ["title"]),
             _fn("schedule_watch_job", "Schedule a durable watch/timer job for deferred/conditional checks.", {"description": {"type": "string"}, "target_host": {"type": "string"}, "expect_state": {"type": "string", "description": "timer | online | offline"}, "delay_seconds": {"type": "integer"}, "followup_instruction": {"type": "string"}}, ["description", "followup_instruction"]),
@@ -1345,7 +1504,8 @@ Operating Rules:
 4. NEVER claim an action succeeded unless the tool returned `status == "ok"` and verified the change.
 5. NEVER stop mid-task or reply "I will check X next" / "அடுத்து X-ல பார்க்கிறேன்" — finish ALL tool calls in this turn before replying.
 6. Keep final voice/chat replies concise, natural, and in the user's language (Tamil or English).
-7. Long-running commands (tsc, builds, scans, batch scripts > ~30s): use `run_pi_background` then `poll_pi_background` instead of `run_pi_command`."""
+7. Long-running commands (tsc, builds, scans, batch scripts > ~30s): use `run_pi_background` then `poll_pi_background` instead of `run_pi_command`.
+8. MULTI-ITEM / MULTI-STEP JOBS (auto-batch rule): Whenever a request involves processing, auditing, editing, or fixing 3 or more items/files/endpoints/pages OR will clearly exceed ~60s across multiple turns, DO NOT ask 'start பண்ணட்டுமா?' and DO NOT try to cram everything into one turn. Immediately decompose it into concrete item commands and call `start_batch_job(title, goal, items, verify_cmd, workdir)` right away, then tell the user it is running in the background and will auto-notify them upon completion."""
 
         convo: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         convo.extend(hist_msgs)
@@ -1398,8 +1558,12 @@ Operating Rules:
                 "temperature": 0.2,
             }
             if provider != "nvidia":
-                kwargs["reasoning_effort"] = "low"
-                kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
+                _eff = get_thinking_effort()
+                if _eff == "off":
+                    kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+                else:
+                    kwargs["reasoning_effort"] = _eff
+                    kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
             resp = await asyncio.to_thread(client.chat.completions.create, **kwargs)
             msg = resp.choices[0].message
             tool_calls = getattr(msg, "tool_calls", None) or []
