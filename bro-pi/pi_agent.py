@@ -2353,6 +2353,45 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
             category=str(body.get("category") or ""),
         )
 
+    @app.get("/today-glance")
+    async def today_glance_route(_auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+        day_str = now_ist.strftime("%Y-%m-%d")
+        try:
+            plans = agent.bro_db.list_plans(limit=50)
+            today_plans = [p for p in plans if str(p.get("event_time") or "").startswith(day_str)]
+            next_title = str(today_plans[0].get("title") or "")[:36] if today_plans else "No events"
+        except Exception:
+            today_plans, next_title = [], "No events"
+        try:
+            spend = agent.bro_db.get_spend_summary("today")
+            spend_inr = round(float(spend.get("total_inr") or spend.get("total") or 0.0), 0)
+        except Exception:
+            spend_inr = 0.0
+        try:
+            h = agent.bro_db.get_health_day(day_str) or {}
+            steps = int(h.get("steps") or 0)
+            sleep_m = int(h.get("sleep_minutes") or 0)
+        except Exception:
+            steps, sleep_m = 0, 0
+        try:
+            fc = agent.bro_db.get_file_index_counts()
+            files_total = sum(int(v or 0) for v in (fc.values() if isinstance(fc, dict) else []))
+        except Exception:
+            files_total = 0
+        return {
+            "ok": True,
+            "day": day_str,
+            "agenda_count": len(today_plans),
+            "next_event": next_title,
+            "spend_today_inr": spend_inr,
+            "steps": steps,
+            "sleep_minutes": sleep_m,
+            "files_indexed": files_total,
+        }
+
     @app.get("/batches")
     async def list_batches_route(limit: int = 10, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
         rows = agent.bro_db.list_batch_jobs(limit=limit)

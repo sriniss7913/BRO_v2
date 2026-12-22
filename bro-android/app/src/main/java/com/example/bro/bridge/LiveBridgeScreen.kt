@@ -222,6 +222,13 @@ fun LiveBridgeScreen(
     var piSshBusy by remember { mutableStateOf(false) }
     var piSshOutput by remember { mutableStateOf("Tap Status, Restart Pi, or Logs to connect to ${config.piSshUser}@${config.piSshHost}.") }
     val turns = remember { mutableStateListOf<TurnEntity>() }
+    val statusSpeakEvent by (wsClient?.statusSpeakEvent ?: remember { kotlinx.coroutines.flow.MutableStateFlow<Pair<Long, String>?>(null) }).collectAsState()
+    LaunchedEffect(statusSpeakEvent) {
+        val msg = statusSpeakEvent?.second?.trim().orEmpty()
+        if (msg.isNotBlank()) {
+            speech.speak(msg)
+        }
+    }
     val chatCompletedEvent by (wsClient?.chatCompletedEvent ?: remember { kotlinx.coroutines.flow.MutableStateFlow<org.json.JSONObject?>(null) }).collectAsState()
     LaunchedEffect(chatCompletedEvent) {
         val ev = chatCompletedEvent ?: return@LaunchedEffect
@@ -1444,7 +1451,7 @@ fun LiveBridgeScreen(
         }
 
         // Cross-device conversation feed (Gemini-style)
-        val uniqueTurns = remember(turns) { turns.distinctBy { it.turnId } }
+        val uniqueTurns = turns.distinctBy { it.turnId }
         LazyColumn(
             state = listState,
             modifier = Modifier

@@ -77,6 +77,64 @@ data class PiHealthSnapshot(
     val activeModel: String = ""
 )
 
+data class TodayGlanceData(
+    val agendaCount: Int = 0,
+    val nextEvent: String = "",
+    val spendTodayInr: Double = 0.0,
+    val steps: Int = 0,
+    val sleepMinutes: Int = 0,
+    val filesIndexed: Int = 0
+)
+
+@Composable
+fun TodayGlanceStrip(
+    data: TodayGlanceData,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 10.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        GlanceMiniCard("Agenda", "${data.agendaCount}", data.nextEvent.ifBlank { "Clear" }, JarvisCyan)
+        GlanceMiniCard("Spend", "₹${data.spendTodayInr.toInt()}", "Today", Color(0xFFFBBF24))
+        val sleepH = if (data.sleepMinutes > 0) "${data.sleepMinutes / 60}h ${data.sleepMinutes % 60}m" else "—"
+        GlanceMiniCard("Health", if (data.steps > 0) "${data.steps}" else "—", "Sleep $sleepH", JarvisGreen)
+        GlanceMiniCard("Files", "${data.filesIndexed}", "Indexed", Color(0xFFA78BFA))
+    }
+}
+
+@Composable
+private fun GlanceMiniCard(title: String, value: String, subtitle: String, accent: Color) {
+    Surface(
+        color = Color(0xFF0E1729),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(0.6.dp, accent.copy(alpha = 0.35f)),
+        modifier = Modifier.width(108.dp)
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+            Text(text = title, color = accent, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+            Text(
+                text = value,
+                color = JarvisTextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                color = JarvisTextSecondary,
+                fontSize = 9.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
 @Composable
 fun DeviceStatusPillsRow(
     piOnline: Boolean,

@@ -1544,6 +1544,16 @@ Operating Rules:
                             detail="Still working (45s update)",
                             job_id=f"{turn_id}:hb",
                         )
+                        await self.agent.ws_hub.send_to(
+                            "phone",
+                            {
+                                "type": "status_speak",
+                                "session_id": session_id,
+                                "turn_id": turn_id,
+                                "message": current_status[0],
+                                "speak": True,
+                            },
+                        )
                     except Exception:
                         pass
 
@@ -1585,6 +1595,13 @@ Operating Rules:
                     convo.append({
                         "role": "user",
                         "content": "Do NOT stop or say 'I will check next'. Execute the next tool call RIGHT NOW and only reply once you have the verified final answer.",
+                    })
+                    continue
+                if draft and "DSML" in draft and round_idx < max_steps - 1:
+                    convo.append({"role": "assistant", "content": "Attempted invalid XML tool call."})
+                    convo.append({
+                        "role": "user",
+                        "content": "Do NOT output raw DSML/XML tool tags in text. Call the proper JSON tool function (e.g. phone_action, run_pi_command, search_file_index) directly.",
                     })
                     continue
                 if (not _any_ok_step()) and claim_nudges < 2 and round_idx < max_steps - 1 and draft and claim_re.search(draft):

@@ -104,6 +104,7 @@ fun ChatScreen(
     var selectedCategory by remember { mutableStateOf("All") }
     var renamingSession by remember { mutableStateOf<SessionSummary?>(null) }
     var healthSnap by remember { mutableStateOf(PiHealthSnapshot()) }
+    var todayGlance by remember { mutableStateOf(TodayGlanceData()) }
     var activeBatch by remember { mutableStateOf<BatchJobInfo?>(null) }
     var showLogsDialog by remember { mutableStateOf(false) }
 
@@ -112,6 +113,7 @@ fun ChatScreen(
             brainSync.syncFromPi()
             sessions = wsClient.fetchSessions()
             healthSnap = wsClient.fetchHealthSnapshot()
+            todayGlance = wsClient.fetchTodayGlance()
             val batches = wsClient.fetchBatches(limit = 3)
             activeBatch = batches.firstOrNull { it.status == "running" }
         }
@@ -120,6 +122,7 @@ fun ChatScreen(
     LaunchedEffect(Unit) {
         while (true) {
             healthSnap = wsClient.fetchHealthSnapshot()
+            todayGlance = wsClient.fetchTodayGlance()
             val batches = wsClient.fetchBatches(limit = 3)
             activeBatch = batches.firstOrNull { it.status == "running" }
             kotlinx.coroutines.delay(if (activeBatch != null) 10_000L else 30_000L)
@@ -387,6 +390,7 @@ fun ChatScreen(
                     }
                 }
             )
+            TodayGlanceStrip(data = todayGlance)
             activeBatch?.let { batch ->
                 BatchProgressBanner(
                     batch = batch,

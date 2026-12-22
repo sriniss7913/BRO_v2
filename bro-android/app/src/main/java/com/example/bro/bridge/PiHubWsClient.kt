@@ -97,6 +97,9 @@ class PiHubWsClient(
     private val _agyJobEvent = MutableStateFlow<JSONObject?>(null)
     val agyJobEvent: StateFlow<JSONObject?> = _agyJobEvent.asStateFlow()
 
+    private val _statusSpeakEvent = MutableStateFlow<Pair<Long, String>?>(null)
+    val statusSpeakEvent: StateFlow<Pair<Long, String>?> = _statusSpeakEvent.asStateFlow()
+
     fun connect() {
         manualDisconnect = false
         val token = config.pcAgentToken
@@ -135,6 +138,12 @@ class PiHubWsClient(
                         "plan_reminder", "plan_conflict" -> _planEvent.value = obj
                         "chat_turn_completed" -> _chatCompletedEvent.value = obj
                         "agy_job_update" -> _agyJobEvent.value = obj
+                        "status_speak" -> {
+                            val msg = obj.optString("message", "").trim()
+                            if (msg.isNotBlank()) {
+                                _statusSpeakEvent.value = System.currentTimeMillis() to msg
+                            }
+                        }
                         "phone_action" -> {
                             val ctx = appContext
                             val action = obj.optString("action", "").trim()
@@ -142,7 +151,12 @@ class PiHubWsClient(
                             val cmd = listOf(action, target).filter { it.isNotBlank() }.joinToString(" ")
                             if (ctx != null && cmd.isNotBlank()) {
                                 wsScope.launch {
-                                    runCatching { LocalIntentRouter.tryHandleDeterministic(ctx, cmd) }
+                                    EdgeGlowOverlay.setActive(ctx, true, EdgeGlowOverlay.Mode.GOLD_RED)
+                                    try {
+                                        runCatching { LocalIntentRouter.tryHandleDeterministic(ctx, cmd) }
+                                    } finally {
+                                        EdgeGlowOverlay.setActive(ctx, false)
+                                    }
                                 }
                             }
                         }
@@ -260,6 +274,12 @@ class PiHubWsClient(
                             )
                             val updated = (_liveSteps.value + ev).takeLast(30)
                             _liveSteps.value = updated
+                            appContext?.let { ctx ->
+                                if (ev.device.contains("PHONE") || ev.title.contains("S24", ignoreCase = true) || ev.title.contains("screen", ignoreCase = true)) {
+                                    val active = ev.status.equals("running", ignoreCase = true)
+                                    EdgeGlowOverlay.setActive(ctx, active, EdgeGlowOverlay.Mode.BLUE)
+                                }
+                            }
                         }
                     }
                 }
@@ -649,6 +669,31 @@ class PiHubWsClient(
                 )
             }
         }.getOrDefault(PiHealthSnapshot())
+    }
+
+    suspend fun fetchTodayGlance(): TodayGlanceData = withContext(Dispatchers.IO) {
+        val token = config.pcAgentToken
+        val baseUrl = config.piUrl.trimEnd('/')
+        if (token.isBlank() || baseUrl.isBlank()) return@withContext TodayGlanceData()
+        val req = Request.Builder()
+            .url("$baseUrl/today-glance")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use TodayGlanceData()
+                val o = JSONObject(resp.body?.string().orEmpty())
+                TodayGlanceData(
+                    agendaCount = o.optInt("agenda_count", 0),
+                    nextEvent = o.optString("next_event", ""),
+                    spendTodayInr = o.optDouble("spend_today_inr", 0.0),
+                    steps = o.optInt("steps", 0),
+                    sleepMinutes = o.optInt("sleep_minutes", 0),
+                    filesIndexed = o.optInt("files_indexed", 0)
+                )
+            }
+        }.getOrDefault(TodayGlanceData())
     }
 
     suspend fun switchModelProvider(provider: String): Boolean = withContext(Dispatchers.IO) {

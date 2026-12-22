@@ -261,21 +261,41 @@ class OverlayService : Service() {
         isDockedFlat = flat
         dockedOnRight = onRight
         val dm = resources.displayMetrics
+        val density = dm.density
         val screenW = dm.widthPixels
+        val icon = bubble.findViewById<ImageView>(R.id.bubbleIcon)
         if (flat) {
-            bubble.scaleX = 0.48f
-            bubble.scaleY = 1.15f
-            bubble.alpha = 0.62f
-            bubbleParams.x = if (onRight) screenW - (bubble.width / 2) else -(bubble.width / 3)
+            // Samsung Edge-Panel-style slim flush tab with zero gap/buffer
+            val tabW = (10 * density).toInt()
+            val tabH = (72 * density).toInt()
+            val innerR = 8 * density
+            bubbleParams.width = tabW
+            bubbleParams.height = tabH
+            bubbleParams.x = if (onRight) screenW - tabW else 0
+            bubble.scaleX = 1.0f
+            bubble.scaleY = 1.0f
+            bubble.alpha = 0.82f
+            icon?.visibility = View.GONE
+            bubble.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(Color.parseColor("#CC00E5FF"))
+                setStroke((1 * density).toInt(), Color.parseColor("#99FFFFFF"))
+                cornerRadii = if (onRight) {
+                    floatArrayOf(innerR, innerR, 0f, 0f, 0f, 0f, innerR, innerR)
+                } else {
+                    floatArrayOf(0f, 0f, innerR, innerR, innerR, innerR, 0f, 0f)
+                }
+            }
         } else {
+            bubbleParams.width = WindowManager.LayoutParams.WRAP_CONTENT
+            bubbleParams.height = WindowManager.LayoutParams.WRAP_CONTENT
             bubble.scaleX = 1.0f
             bubble.scaleY = 1.0f
             bubble.alpha = 1.0f
-            if (onRight) {
-                bubbleParams.x = (screenW - bubble.width - (8 * dm.density).toInt()).coerceAtLeast(0)
-            } else {
-                bubbleParams.x = (8 * dm.density).toInt()
-            }
+            bubble.background = null
+            icon?.visibility = View.VISIBLE
+            val bubbleEstW = (58 * density).toInt()
+            bubbleParams.x = if (onRight) (screenW - bubbleEstW - (6 * density).toInt()).coerceAtLeast(0) else (6 * density).toInt()
         }
         runCatching { windowManager.updateViewLayout(bubble, bubbleParams) }
     }
