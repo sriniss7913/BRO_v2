@@ -1518,7 +1518,8 @@ class BroStateDB:
             try:
                 dt = _dt.fromisoformat(ev_raw.replace("Z", "+00:00"))
                 if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=_tz.utc)
+                    # plans.event_time is stored as naive IST (e.g. "2026-12-24 11:00")
+                    dt = dt.replace(tzinfo=ist)
                 dt_ist = dt.astimezone(ist)
             except Exception:
                 continue
