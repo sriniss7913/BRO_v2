@@ -1142,6 +1142,33 @@ Required JSON Schema:
                         pass
                 return {"status": "ok", "data": {"batch_id": bid, "status": "stopped"}, "error_code": None}
 
+            if action == "list_mcp_tools":
+                import mcp_host
+                srv = str(params.get("server") or "").strip()
+                if not srv:
+                    return {"status": "ok", "data": {"servers": mcp_host.list_servers()}, "error_code": None}
+                res = await asyncio.to_thread(mcp_host.list_tools, srv)
+                return {"status": "ok" if res.get("ok") else "error", "data": res, "error_code": None if res.get("ok") else "mcp_list_failed"}
+
+            if action == "call_mcp_tool":
+                import mcp_host
+                srv = str(params.get("server") or "").strip()
+                tool = str(params.get("tool") or "").strip()
+                args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+                if not srv or not tool:
+                    return {"status": "error", "error_code": "missing_mcp_args", "data": "server and tool are required for call_mcp_tool."}
+                res = await asyncio.to_thread(mcp_host.call_tool, srv, tool, args)
+                return {"status": "ok" if res.get("ok") else "error", "data": res, "error_code": None if res.get("ok") else "mcp_call_failed"}
+
+            if action == "install_mcp_server":
+                import mcp_host
+                name = str(params.get("name") or "").strip()
+                cmd = str(params.get("command") or "").strip()
+                args = params.get("args") if isinstance(params.get("args"), list) else []
+                env = params.get("env") if isinstance(params.get("env"), dict) else None
+                res = await asyncio.to_thread(mcp_host.register_server, name, cmd, args, env)
+                return {"status": "ok" if res.get("ok") else "error", "data": res, "error_code": None if res.get("ok") else "mcp_install_failed"}
+
             if action == "push_file_to_pc":
                 import base64 as _b64
                 fpath = str(params.get("path") or params.get("source_path") or "").strip()
@@ -1435,6 +1462,9 @@ Required JSON Schema:
             _fn("push_file_to_phone", "Send a Pi file (e.g. /home/tony/ups_on.py or /home/tony/shared/...) directly as an attachment into the phone chat.", {"path": {"type": "string"}}, ["path"]),
             _fn("save_skill", "Save or update a reusable skill playbook in brain/skills/<name>.md and broadcast brain_updated.", {"name": {"type": "string"}, "description": {"type": "string"}, "triggers": {"type": "array", "items": {"type": "string"}}, "instructions": {"type": "string"}}, ["name", "description", "instructions"]),
             _fn("manage_user_rule", "Add or delete a persistent rule in brain/user.md ONLY when explicitly requested.", {"rule_action": {"type": "string", "enum": ["add", "delete"]}, "rule_text": {"type": "string"}}, ["rule_action", "rule_text"]),
+            _fn("list_mcp_tools", "List installed Claude/AGY-compatible MCP servers (omit server) or list the tools of one server from mcp_servers.json.", {"server": {"type": "string"}}),
+            _fn("call_mcp_tool", "Invoke a tool on an installed stdio MCP server configured in mcp_servers.json.", {"server": {"type": "string"}, "tool": {"type": "string"}, "arguments": {"type": "object"}}, ["server", "tool"]),
+            _fn("install_mcp_server", "Persistently register a Claude/AGY-compatible stdio MCP server into /home/tony/bro-pi/mcp_servers.json (clone/install repo dependencies via run_pi_command first if given a GitHub URL).", {"name": {"type": "string"}, "command": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}, "env": {"type": "object"}}, ["name", "command"]),
         ]
 
     async def _run_unified_deepseek_loop(
@@ -1684,6 +1714,9 @@ Operating Rules:
                     "push_file_to_phone": "Sending file to Galaxy S24",
                     "save_skill": "Saving reusable brain skill",
                     "manage_user_rule": "Updating persistent user rule",
+                    "list_mcp_tools": "Listing installed MCP tools",
+                    "call_mcp_tool": "Running external MCP tool",
+                    "install_mcp_server": "Installing new MCP server",
                 }
                 short_status = _tool_labels.get(tname, f"Executing {tname.replace('_', ' ')}")
                 current_status[0] = short_status
