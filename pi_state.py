@@ -335,8 +335,10 @@ class PiStateDB:
     USD_INR_RATE = float(os.getenv("USD_INR_RATE", "92.78"))
 
     # USD per 1M tokens: (cache_hit_input, cache_miss_input, output)
+    # Verda Inference (inference.verda.com) published rates, USD per 1M tokens:
+    # (cache-hit input, cache-miss input, output). Flat pricing, no peak/off-peak.
     _DEEPSEEK_PRICING = {
-        "flash": {"off_peak": (0.003, 0.15, 0.60), "peak": (0.006, 0.30, 1.20)},
+        "flash": {"off_peak": (0.012, 0.30, 1.20), "peak": (0.012, 0.30, 1.20)},
         "pro": {"off_peak": (0.022, 0.66, 1.98), "peak": (0.044, 1.32, 3.96)},
     }
 
@@ -411,6 +413,28 @@ class PiStateDB:
         )
         self._conn.commit()
         return cost
+
+    def get_llm_cost_brief(self, period: str = "today") -> dict[str, Any]:
+        """Compact LLM cost block for embedding into spend summaries."""
+        s = self.get_llm_cost_summary(period=period)
+        by_provider: dict[str, dict[str, Any]] = {}
+        for row in s.get("by_model") or []:
+            prov = (row.get("provider") or "unknown").strip() or "unknown"
+            e = by_provider.setdefault(prov, {"provider": prov, "inr": 0.0, "calls": 0})
+            e["inr"] = round(e["inr"] + float(row.get("inr") or 0.0), 4)
+            e["calls"] += int(row.get("calls") or 0)
+        return {
+            "source_table": "usage_ledger",
+            "period": s.get("period"),
+            "as_of_ist": s.get("as_of_ist"),
+            "total_inr": s.get("total_inr"),
+            "total_usd": s.get("total_usd"),
+            "calls": s.get("calls"),
+            "input_tokens": s.get("input_tokens"),
+            "output_tokens": s.get("output_tokens"),
+            "cached_tokens": s.get("cached_tokens"),
+            "by_provider": sorted(by_provider.values(), key=lambda z: z["inr"], reverse=True),
+        }
 
     def get_llm_cost_summary(self, period: str = "today") -> dict[str, Any]:
         period = (period or "today").strip().lower()

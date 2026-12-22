@@ -1069,8 +1069,16 @@ class BroPiAgent:
             return self.brain.update_user_profile(content=content, append=append)
 
         def get_spend_summary(period: str = "month", month: str = "") -> dict[str, Any]:
-            """Get recorded UPI/bank spend, income, net savings, and itemized/category breakdown for period='today' or period='month' (IST)."""
-            return self.bro_db.get_spend_summary(period=period, month=month or None)
+            """Get recorded UPI/bank spend, income, net savings, and itemized/category breakdown for period='today' or period='month' (IST). Includes llm_cost (DeepSeek/Gemini API spend in INR) and total_spend_with_llm."""
+            _res = self.bro_db.get_spend_summary(period=period, month=month or None)
+            try:
+                _lp = "today" if str(period).strip().lower() == "today" else "month"
+                _lc = self.state.get_llm_cost_brief(period=_lp)
+                _res["llm_cost"] = _lc
+                _res["total_spend_with_llm"] = round(float(_res.get("total_spend") or 0.0) + float(_lc.get("total_inr") or 0.0), 2)
+            except Exception:
+                pass
+            return _res
 
         def get_phone_network_info() -> dict[str, Any]:
             self._emit_ws_step_sync(self._active_turn_id or "net-info", "running", "Querying phone network info...", "Checking Wi-Fi & Tailscale", device="PHONE")
@@ -2568,7 +2576,15 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
 
     @app.get("/finance/summary")
     async def finance_summary(month: str = "", period: str = "month", _auth: None = Depends(_verify_token)) -> dict[str, Any]:
-        return agent.bro_db.get_spend_summary(period=period, month=month or None)
+        _res = agent.bro_db.get_spend_summary(period=period, month=month or None)
+        try:
+            _lp = "today" if str(period).strip().lower() == "today" else "month"
+            _lc = agent.state.get_llm_cost_brief(period=_lp)
+            _res["llm_cost"] = _lc
+            _res["total_spend_with_llm"] = round(float(_res.get("total_spend") or 0.0) + float(_lc.get("total_inr") or 0.0), 2)
+        except Exception:
+            pass
+        return _res
 
     @app.post("/finance/recategorize")
     async def finance_recategorize(body: dict[str, Any], _auth: None = Depends(_verify_token)) -> dict[str, Any]:

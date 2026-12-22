@@ -755,7 +755,15 @@ Required JSON Schema:
 
             if action in ("finance_db", "get_spend_summary", "spend"):
                 period = str(params.get("period") or "today")
-                return {"status": "ok", "data": self.agent.bro_db.get_spend_summary(period=period), "error_code": None}
+                _res = self.agent.bro_db.get_spend_summary(period=period)
+                try:
+                    _lp = "today" if period.strip().lower() == "today" else "month"
+                    _lc = self.agent.state.get_llm_cost_brief(period=_lp)
+                    _res["llm_cost"] = _lc
+                    _res["total_spend_with_llm"] = round(float(_res.get("total_spend") or 0.0) + float(_lc.get("total_inr") or 0.0), 2)
+                except Exception:
+                    pass
+                return {"status": "ok", "data": _res, "error_code": None}
 
             if action in ("get_llm_cost", "llm_cost", "llm_spend", "model_cost"):
                 period = str(params.get("period") or "today")

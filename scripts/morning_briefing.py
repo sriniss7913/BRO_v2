@@ -125,6 +125,33 @@ def build_briefing(db_path: Path | str = DB_PATH) -> dict:
         lines.append(f"Yesterday spend: Rs {y_spend:.0f} (top: {top[0]} Rs {top[1]:.0f})")
     else:
         lines.append("Yesterday spend: none recorded")
+
+    # LLM API cost (usage_ledger lives in pi_state.db, next to bro_state.db)
+    llm_y = 0.0
+    llm_m = 0.0
+    llm_calls = 0
+    try:
+        _pdb = Path(str(db_path)).with_name("pi_state.db")
+        if _pdb.exists():
+            _lc = sqlite3.connect(str(_pdb))
+            _lc.row_factory = sqlite3.Row
+            try:
+                _r = _lc.execute(
+                    "SELECT COALESCE(SUM(estimated_inr), 0.0) AS inr, COUNT(*) AS calls FROM usage_ledger WHERE date_key = ?",
+                    (yesterday.strftime("%Y-%m-%d"),),
+                ).fetchone()
+                llm_y = float(_r["inr"] or 0.0)
+                llm_calls = int(_r["calls"] or 0)
+                _r2 = _lc.execute(
+                    "SELECT COALESCE(SUM(estimated_inr), 0.0) AS inr FROM usage_ledger WHERE substr(date_key, 1, 7) = ?",
+                    (today.strftime("%Y-%m"),),
+                ).fetchone()
+                llm_m = float(_r2["inr"] or 0.0)
+            finally:
+                _lc.close()
+    except Exception:
+        pass
+    lines.append(f"LLM cost: yesterday Rs {llm_y:.2f} ({llm_calls} calls) | this month Rs {llm_m:.2f}")
     try:
         _hc = sqlite3.connect(str(db_path))
         _hc.row_factory = sqlite3.Row
@@ -167,6 +194,9 @@ def build_briefing(db_path: Path | str = DB_PATH) -> dict:
         "agenda_count": len(agenda),
         "reminder_count": len(reminders),
         "yesterday_spend": round(y_spend, 2),
+        "llm_cost_yesterday": round(llm_y, 4),
+        "llm_cost_month": round(llm_m, 4),
+        "llm_calls_yesterday": llm_calls,
         "text": "\n".join(lines),
     }
 
