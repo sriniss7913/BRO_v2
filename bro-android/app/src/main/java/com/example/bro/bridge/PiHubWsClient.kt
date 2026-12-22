@@ -67,6 +67,8 @@ class PiHubWsClient(
     private var pcFallbackWs: WebSocket? = null
     @Volatile
     private var manualDisconnect = false
+    @Volatile
+    private var phoneUiCancelSuppressUntilMs = 0L
     private var reconnectJob: kotlinx.coroutines.Job? = null
     private var reconnectAttempts = 0
 
@@ -276,8 +278,11 @@ class PiHubWsClient(
                             _liveSteps.value = updated
                             appContext?.let { ctx ->
                                 if (ev.device.contains("PHONE") || ev.title.contains("S24", ignoreCase = true) || ev.title.contains("screen", ignoreCase = true)) {
-                                    val active = ev.status.equals("running", ignoreCase = true)
-                                    EdgeGlowOverlay.setActive(ctx, active, EdgeGlowOverlay.Mode.BLUE)
+                                    val isRunning = ev.status.equals("running", ignoreCase = true)
+                                    val suppressed = isRunning && System.currentTimeMillis() < phoneUiCancelSuppressUntilMs
+                                    if (!suppressed) {
+                                        EdgeGlowOverlay.setActive(ctx, isRunning, EdgeGlowOverlay.Mode.BLUE)
+                                    }
                                 }
                             }
                         }
@@ -444,6 +449,27 @@ class PiHubWsClient(
     fun clearSteps() {
         _liveSteps.value = emptyList()
         appContext?.let { EdgeGlowOverlay.setActive(it, false) }
+    }
+
+    fun cancelPhoneUiAutomation(sessionId: String = config.sessionId) {
+        phoneUiCancelSuppressUntilMs = System.currentTimeMillis() + 8_000L
+        appContext?.let { EdgeGlowOverlay.setActive(it, false) }
+        val token = config.pcAgentToken
+        val baseUrl = config.piUrl.trimEnd('/')
+        if (token.isBlank() || baseUrl.isBlank()) return
+        wsScope.launch {
+            runCatching {
+                val body = JSONObject()
+                    .put("session_id", sessionId)
+                    .put("scope", "phone_ui")
+                val req = Request.Builder()
+                    .url("$baseUrl/chat/cancel")
+                    .header("Authorization", "Bearer $token")
+                    .post(body.toString().toRequestBody(jsonMedia))
+                    .build()
+                client.newCall(req).execute().use { }
+            }
+        }
     }
 
     fun clearPlanEvent() {

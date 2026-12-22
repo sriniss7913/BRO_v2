@@ -72,6 +72,7 @@ class CancelRequest(BaseModel):
     turn_id: str | None = None
     request_id: str | None = None
     session_id: str = "default"
+    scope: str = ""
 
 
 class SyncTurnsRequest(BaseModel):
@@ -1941,12 +1942,20 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
 
     @app.post("/chat/cancel")
     async def cancel_chat(req: CancelRequest, _auth: None = Depends(_verify_token)) -> dict[str, Any]:
+        from adb_ui_agent import request_phone_ui_cancel
         tid = (req.turn_id or req.request_id or "").strip()
+        scope = (req.scope or "").strip().lower()
+        if scope == "phone_ui":
+            request_phone_ui_cancel()
+            await agent.ws_hub.emit_step("phone", req.session_id, tid or "phone_ui", "cancelled", "Phone UI automation cancelled", "")
+            return {"ok": True, "scope": "phone_ui", "cancelled": tid or "phone_ui"}
         if tid:
+            request_phone_ui_cancel()
             app.state.cancelled_ids.add(tid)
             task = app.state.active_tasks.get(tid)
             if task is not None and not task.done():
                 task.cancel()
+            await agent.ws_hub.emit_step("phone", req.session_id, tid, "cancelled", "Task cancelled", "")
         return {"ok": True, "cancelled": tid}
 
     @app.post("/chat")
@@ -1959,6 +1968,11 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
 
         turn_id = (req.turn_id or req.request_id or str(uuid.uuid4())).strip()
         app.state.cancelled_ids.discard(turn_id)
+        try:
+            from adb_ui_agent import clear_phone_ui_cancel
+            clear_phone_ui_cancel()
+        except Exception:
+            pass
         agent.state.upsert_turns([
             {
                 "turn_id": turn_id,
@@ -2053,6 +2067,11 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
 
         turn_id = (req.turn_id or req.request_id or str(uuid.uuid4())).strip()
         app.state.cancelled_ids.discard(turn_id)
+        try:
+            from adb_ui_agent import clear_phone_ui_cancel
+            clear_phone_ui_cancel()
+        except Exception:
+            pass
         task = asyncio.create_task(agent.chat_audio(wav_bytes, session_id=req.session_id, locale=req.locale, turn_id=turn_id))
         app.state.active_tasks[turn_id] = task
         try:

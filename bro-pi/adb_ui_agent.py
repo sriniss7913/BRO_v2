@@ -9,6 +9,7 @@ import logging
 import re
 import shlex
 import subprocess
+import threading
 import time
 import xml.etree.ElementTree as ET
 from typing import Any
@@ -17,6 +18,18 @@ from deepseek_client import DeepSeekClient, build_user_multimodal_content
 
 logger = logging.getLogger(__name__)
 import os as _os
+
+PHONE_UI_CANCEL_EVENT = threading.Event()
+
+
+def request_phone_ui_cancel() -> None:
+    """Signal active ADB XML/Vision loops to stop before their next tap/swipe."""
+    PHONE_UI_CANCEL_EVENT.set()
+
+
+def clear_phone_ui_cancel() -> None:
+    """Clear the phone UI cancel signal before starting a new turn."""
+    PHONE_UI_CANCEL_EVENT.clear()
 
 DEFAULT_ADB_TARGET = (_os.getenv("PHONE_ADB_TARGET", "").strip() or "100.78.190.60:34695")
 
@@ -229,6 +242,8 @@ def run_adb_xml_loop(
     no_change_streak = 0
 
     for step in range(max_steps):
+        if PHONE_UI_CANCEL_EVENT.is_set():
+            return {"ok": False, "completed": False, "tier": "adb_xml", "reason": "cancelled_by_user", "history": history}
         dump = adb_dump_xml(target=target)
         if not dump.get("ok") or dump.get("count", 0) <= 2:
             dump_failures += 1
@@ -404,6 +419,8 @@ def run_adb_vision_loop(
 
     history: list[str] = []
     for step in range(max_steps):
+        if PHONE_UI_CANCEL_EVENT.is_set():
+            return {"ok": False, "completed": False, "tier": "adb_vision", "reason": "cancelled_by_user", "history": history}
         cap = adb_screencap_jpeg_b64(target=target)
         if not cap.get("ok"):
             return {"ok": False, "completed": False, "tier": "adb_vision", "reason": cap.get("error", "screencap_failed"), "history": history}

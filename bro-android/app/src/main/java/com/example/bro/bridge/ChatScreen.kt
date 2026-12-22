@@ -479,7 +479,7 @@ fun ChatScreen(
                     phoneTaskReply = phoneTaskReply,
                     onTriggerPhoneTask = onTriggerPhoneTask,
                     onCancelPhoneTask = {
-                        EdgeGlowOverlay.setActive(context, false)
+                        wsClient.cancelPhoneUiAutomation(activeSessionId)
                         wsClient.clearSteps()
                         onCancelPhoneTask()
                     },
