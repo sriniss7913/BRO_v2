@@ -1821,6 +1821,39 @@ Operating Rules:
         self._active_provider = provider
         if attachment_ids:
             return await self._handle_attached_turn(message, attachment_ids, provider, session_id=session_id)
+        if not is_watch_followup:
+            import re as _gre
+            _clean = _gre.sub(r"[^a-zA-Z\s\u0B80-\u0BFF]", "", (message or "")).strip().lower()
+            _clean = " ".join(_clean.split())
+            _instant_replies = {
+                "hi": "Hi Srini! How can I help?",
+                "hii": "Hi Srini! How can I help?",
+                "hello": "Hello Srini! How can I help?",
+                "hey": "Hey Srini! What do you need?",
+                "hey bro": "Hey Srini! Ready when you are.",
+                "hi bro": "Hi Srini! Ready when you are.",
+                "vanakkam": "வணக்கம் ஸ்ரீனி! என்ன உதவி வேணும்?",
+                "good morning": "Good morning Srini! What's on your list today?",
+                "good afternoon": "Good afternoon Srini! How can I help?",
+                "good evening": "Good evening Srini! How can I help?",
+                "good night": "Good night Srini! Rest well.",
+                "thanks": "Anytime, Srini!",
+                "thank you": "Anytime, Srini!",
+                "nandri": "எப்போதும் உதவ ரெடி, ஸ்ரீனி!",
+                "bye": "Bye Srini! Ping me anytime.",
+                "bye bye": "Bye Srini! Catch you later.",
+                "see you": "See you later, Srini!",
+            }
+            if _clean in _instant_replies:
+                return {
+                    "ok": True,
+                    "reply": _instant_replies[_clean],
+                    "estimated_inr": 0.0,
+                    "citations": [],
+                    "images": [],
+                    "attachments": [],
+                    "step_results": {},
+                }
         if turn_id and is_watch_followup:
             self._is_watch_followup_turn[turn_id] = True
         if provider in ("deepseek", "nvidia"):
