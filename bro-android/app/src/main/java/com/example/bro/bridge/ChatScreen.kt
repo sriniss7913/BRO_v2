@@ -46,11 +46,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.text.ClickableText
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -586,17 +592,58 @@ fun RichMarkdownContent(
                     }
                 }
             } else if (body.isNotBlank()) {
-                val cleanDisplay = remember(body) {
-                    body.trim()
-                        .replace(Regex("""\[([^\]]+)\]\(https?://[^)]+\)""")) { m -> m.groupValues[1] }
-                        .replace(Regex("""https?://\S+""")) { m ->
-                            runCatching { android.net.Uri.parse(m.value).host?.removePrefix("www.") ?: "link" }.getOrDefault("link")
+                val uriHandler = LocalUriHandler.current
+                val linkPattern = remember { Regex("""\[([^\]]+)\]\((https?://[^)\s]+)\)|(https?://[^\s)]+)""") }
+                val annotated = remember(body) {
+                    val trimmed = body.trim()
+                    buildAnnotatedString {
+                        var cursor = 0
+                        for (m in linkPattern.findAll(trimmed)) {
+                            if (m.range.first > cursor) {
+                                append(trimmed.substring(cursor, m.range.first))
+                            }
+                            val mdLabel = m.groupValues[1]
+                            val mdUrl = m.groupValues[2]
+                            val bareUrl = m.groupValues[3]
+                            val targetUrl = mdUrl.ifBlank { bareUrl }
+                            val displayLabel = if (mdLabel.isNotBlank()) {
+                                mdLabel
+                            } else {
+                                runCatching { android.net.Uri.parse(bareUrl).host?.removePrefix("www.") ?: "link" }
+                                    .getOrDefault("link")
+                            }
+                            val start = length
+                            append(displayLabel)
+                            addStyle(
+                                style = SpanStyle(
+                                    color = JarvisCyan,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textDecoration = TextDecoration.Underline
+                                ),
+                                start = start,
+                                end = length
+                            )
+                            addStringAnnotation(
+                                tag = "URL",
+                                annotation = targetUrl,
+                                start = start,
+                                end = length
+                            )
+                            cursor = m.range.last + 1
                         }
+                        if (cursor < trimmed.length) {
+                            append(trimmed.substring(cursor))
+                        }
+                    }
                 }
-                Text(
-                    text = cleanDisplay,
-                    color = JarvisTextPrimary,
-                    fontSize = 14.sp
+                ClickableText(
+                    text = annotated,
+                    style = TextStyle(color = JarvisTextPrimary, fontSize = 14.sp),
+                    onClick = { offset ->
+                        annotated.getStringAnnotations(tag = "URL", start = offset, end = offset)
+                            .firstOrNull()
+                            ?.let { ann -> runCatching { uriHandler.openUri(ann.item) } }
+                    }
                 )
             }
         }
