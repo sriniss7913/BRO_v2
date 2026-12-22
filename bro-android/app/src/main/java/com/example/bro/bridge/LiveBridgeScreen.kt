@@ -225,8 +225,13 @@ fun LiveBridgeScreen(
     val statusSpeakEvent by (wsClient?.statusSpeakEvent ?: remember { kotlinx.coroutines.flow.MutableStateFlow<Pair<Long, String>?>(null) }).collectAsState()
     LaunchedEffect(statusSpeakEvent) {
         val msg = statusSpeakEvent?.second?.trim().orEmpty()
-        if (msg.isNotBlank()) {
+        if ((isBusy || phoneTaskRunning) && msg.isNotBlank()) {
             speech.speak(msg)
+        }
+    }
+    LaunchedEffect(isBusy, phoneTaskRunning) {
+        if (!isBusy && !phoneTaskRunning) {
+            EdgeGlowOverlay.setActive(context, false)
         }
     }
     val chatCompletedEvent by (wsClient?.chatCompletedEvent ?: remember { kotlinx.coroutines.flow.MutableStateFlow<org.json.JSONObject?>(null) }).collectAsState()

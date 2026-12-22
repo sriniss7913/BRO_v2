@@ -40,6 +40,7 @@ class LocalSpeechController(context: Context) {
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var pendingSpeakText: String? = null
     private var activeLocaleTag = BridgeConfig.DEFAULT_LOCALE
     @Volatile private var bargeInActive = false
     @Volatile private var communicationModeActive = false
@@ -209,6 +210,10 @@ class LocalSpeechController(context: Context) {
                     }
                 })
                 applyLocale(activeLocaleTag)
+                pendingSpeakText?.let { queued ->
+                    pendingSpeakText = null
+                    speak(queued)
+                }
             } else {
                 ttsReady = false
                 _speechError.value = "TTS engine init failed (status=$status)"
@@ -260,7 +265,8 @@ class LocalSpeechController(context: Context) {
             .take(3500)
         if (clean.isEmpty()) return
         if (!ttsReady || tts == null) {
-            _speechError.value = "TTS engine not ready yet."
+            pendingSpeakText = clean
+            if (tts == null) initTts()
             return
         }
         stopSpeaking()

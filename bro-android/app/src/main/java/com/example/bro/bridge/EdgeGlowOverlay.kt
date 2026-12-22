@@ -31,14 +31,17 @@ object EdgeGlowOverlay {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var glowView: EdgeGlowView? = null
     private var wm: WindowManager? = null
+    private val safetyHideRunnable = Runnable { hideInternal() }
 
     fun setActive(context: Context, active: Boolean, mode: Mode = Mode.GOLD_RED) {
         val appCtx = context.applicationContext
         mainHandler.post {
+            mainHandler.removeCallbacks(safetyHideRunnable)
             if (!active) {
                 hideInternal()
                 return@post
             }
+            mainHandler.postDelayed(safetyHideRunnable, 60_000L)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(appCtx)) {
                 return@post
             }

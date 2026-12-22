@@ -478,7 +478,11 @@ fun ChatScreen(
                     phoneTaskRunning = phoneTaskRunning,
                     phoneTaskReply = phoneTaskReply,
                     onTriggerPhoneTask = onTriggerPhoneTask,
-                    onCancelPhoneTask = onCancelPhoneTask,
+                    onCancelPhoneTask = {
+                        EdgeGlowOverlay.setActive(context, false)
+                        wsClient.clearSteps()
+                        onCancelPhoneTask()
+                    },
                     modifier = Modifier.weight(1f)
                 )
             }

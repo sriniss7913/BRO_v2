@@ -2367,7 +2367,7 @@ def create_app(config: PiConfig | None = None, html_page: str | None = None) -> 
             today_plans, next_title = [], "No events"
         try:
             spend = agent.bro_db.get_spend_summary("today")
-            spend_inr = round(float(spend.get("total_inr") or spend.get("total") or 0.0), 0)
+            spend_inr = round(float(spend.get("total_spend") or spend.get("total_inr") or spend.get("total") or 0.0), 0)
         except Exception:
             spend_inr = 0.0
         try:

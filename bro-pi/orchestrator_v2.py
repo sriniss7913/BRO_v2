@@ -1536,6 +1536,8 @@ Operating Rules:
                     await asyncio.wait_for(_hb_stop.wait(), timeout=45.0)
                     return
                 except asyncio.TimeoutError:
+                    if _hb_stop.is_set():
+                        return
                     try:
                         await self.agent.emit_live_step(
                             session_id,
@@ -1544,16 +1546,17 @@ Operating Rules:
                             detail="Still working (45s update)",
                             job_id=f"{turn_id}:hb",
                         )
-                        await self.agent.ws_hub.send_to(
-                            "phone",
-                            {
-                                "type": "status_speak",
-                                "session_id": session_id,
-                                "turn_id": turn_id,
-                                "message": current_status[0],
-                                "speak": True,
-                            },
-                        )
+                        if not _hb_stop.is_set():
+                            await self.agent.ws_hub.send_to(
+                                "phone",
+                                {
+                                    "type": "status_speak",
+                                    "session_id": session_id,
+                                    "turn_id": turn_id,
+                                    "message": current_status[0],
+                                    "speak": True,
+                                },
+                            )
                     except Exception:
                         pass
 

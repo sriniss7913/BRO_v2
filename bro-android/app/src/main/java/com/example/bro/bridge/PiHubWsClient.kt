@@ -443,6 +443,7 @@ class PiHubWsClient(
 
     fun clearSteps() {
         _liveSteps.value = emptyList()
+        appContext?.let { EdgeGlowOverlay.setActive(it, false) }
     }
 
     fun clearPlanEvent() {
