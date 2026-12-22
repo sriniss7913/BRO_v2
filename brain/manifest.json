@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-22T11:07:31.648948+00:00",
+  "version": "2026-12-22T11:11:17.524343+00:00",
   "files": {
     "file_registry.json": {
       "sha256": "7afc84203d722c11b793f363fe1d9166902f22ea7244b8c3a21d635bf38ae8b0",
@@ -27,9 +27,9 @@
       "updated_at": "2026-12-21T15:09:33.491298+00:00"
     },
     "skills/auto_failure_run_pi_command.md": {
-      "sha256": "ac27a201b6261f3be4da8b351234b1ea26e4900ce7fc3fe8fa17a02a56bcfa56",
-      "size_bytes": 926,
-      "updated_at": "2026-12-22T11:04:26.249245+00:00"
+      "sha256": "924e3883bb023220358cdb13be280af330a00de1de7e3c18757366830cbfff3b",
+      "size_bytes": 895,
+      "updated_at": "2026-12-22T11:11:17.511463+00:00"
     },
     "skills/auto_failure_schedule_watch_job.md": {
       "sha256": "8c789f0a8e4266e8c1466f7089f8a3d2d03cbb307bf9c20a3b2214b10ad070a2",

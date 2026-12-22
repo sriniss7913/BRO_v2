@@ -1371,6 +1371,13 @@ Operating Rules:
             re.IGNORECASE,
         )
         claim_nudges = 0
+        perm_nudges = 0
+        perm_re = re.compile(
+            r"(பண்ணட்டுமா|செய்யட்டுமா|தொடரட்டுமா|ஆரம்பிக்கட்டுமா|start\s*பண்ணட்டுமா|"
+            r"shall\s+i\b|should\s+i\b|want\s+me\s+to|do\s+you\s+want\s+me|"
+            r"ok\s*va\??|சொல்லுங்க)",
+            re.IGNORECASE,
+        )
         import difflib as _difflib
         _norm_txt = lambda t: " ".join(str(t or "").lower().split())
         said_replies: list[str] = [m.get("content", "") for m in hist_msgs if m.get("role") == "assistant" and m.get("content")][-2:]
@@ -1426,6 +1433,14 @@ Operating Rules:
                     convo.append({
                         "role": "user",
                         "content": "STOP: you made ZERO tool calls this turn, so NOTHING was actually executed. You must NOT claim any action succeeded. Either call the required tool(s) NOW, or reply honestly that nothing was executed yet.",
+                    })
+                    continue
+                if perm_nudges < 2 and round_idx < max_steps - 1 and draft and perm_re.search(draft):
+                    perm_nudges += 1
+                    convo.append({"role": "assistant", "content": draft})
+                    convo.append({
+                        "role": "user",
+                        "content": "Do NOT ask the user for permission to continue. The user already told you to proceed. Call the next tool RIGHT NOW and finish the work; only ask for confirmation for irreversible/financial actions (payment, checkout, deleting data, sending money).",
                     })
                     continue
                 if draft:
@@ -1780,7 +1795,7 @@ Rules:
 - NEVER tell the user a device is offline or ask them to turn on PC/UPS UNLESS `error_type == "DEVICE_OFFLINE"`.
 - For `EXECUTION_TIMEOUT`, `INVALID_PATH`, or `CONTRACT_ERROR`, explain the exact cause and next step clearly (the device IS online).
 - NEVER say 'I will check X next' or 'அடுத்து X-ல பார்க்கிறேன்' — there is NO background continuation after this reply. Summarize only what was already checked and found.
-- NEVER ask the user for permission to continue a read-only search/lookup (e.g. 'தொடர்ந்து சர்ச் பண்ணட்டுமா?'). Only ask confirmation for irreversible/financial actions."""
+- NEVER ask the user for permission to continue a read-only search/lookup or a code-edit batch (e.g. 'தொடர்ந்து சர்ச் பண்ணட்டுமா?', 'start பண்ணட்டுமா?'). Only ask confirmation for irreversible/financial actions."""
         cfg = types.GenerateContentConfig(
             system_instruction=self.agent._build_system_instruction(query=message, session_id=session_id),
             temperature=0.3,
