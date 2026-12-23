@@ -234,7 +234,9 @@ class BroPiVoiceAgent:
         return (
             f"{soul}\n\n"
             "## Voice & Tool Rules\n"
-            "- Speak naturally in concise English or Tanglish (1-3 short sentences).\n"
+            "- Speak like a real person talking, not a report. Use natural spoken sentences with normal rhythm and pauses.\n"
+            "- Never read out bullet points, numbered lists, markdown, tables, or symbols. Say the content in plain speech.\n"
+            "- Keep replies short (1-3 sentences) unless the user asks for detail.\n"
             "- You have full read/list/search access across the Raspberry Pi filesystem (`/`, `/home/tony`, `~/bro-pi`, USB drives) via `list_dir`, `navigate`, `search_files`, `read_file`, and `open_file`. Write/overwrite/delete actions remain gated.\n"
             "- Use `web_search` for live web facts, `remember_fact` / `recall_memory` / `forget_memory` for persistent memory, and `execute_deep_task` for multi-step or Windows PC jobs.\n"
             "- If the user asks to switch to text mode or CLI mode (e.g. 'switch to text mode'), call `switch_to_text_mode` immediately and say a brief confirmation.\n"
@@ -480,6 +482,13 @@ class BroPiVoiceAgent:
             response_modalities=[types.Modality.AUDIO],
             system_instruction=self._build_system_instruction(),
             tools=live_tools,
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                        voice_name=self.config.live_voice_name,
+                    )
+                )
+            ),
             input_audio_transcription=types.AudioTranscriptionConfig(),
             output_audio_transcription=types.AudioTranscriptionConfig(),
         )

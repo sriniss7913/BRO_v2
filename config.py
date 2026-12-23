@@ -58,6 +58,7 @@ class PiConfig:
 
     gemini_api_key: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", ""))
     gemini_live_model: str = field(default_factory=lambda: os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live"))
+    live_voice_name: str = field(default_factory=lambda: os.getenv("GEMINI_LIVE_VOICE", "Charon"))
     gemini_reasoning_model: str = field(
         default_factory=lambda: os.getenv("GEMINI_REASONING_MODEL", "gemini-3.8-flash")
     )
