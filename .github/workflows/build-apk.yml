@@ -5,6 +5,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bro-android
+
     steps:
       - uses: actions/checkout@v4
 
@@ -26,4 +30,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bro-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: bro-android/app/build/outputs/apk/debug/*.apk
