@@ -143,17 +143,6 @@ fun ChatScreen(
         AccessibilityWatchdog.ensureAccessibilityEnabled(context)
         wsClient.connect()
         refreshSessionsAndBrain()
-        if (config.wakeWordEnabled) {
-            val baseHttp = if (config.routeMode == BridgeRouteMode.ROUTE_PC) config.pcUrl else config.piUrl
-            val targetAg = if (config.routeMode == BridgeRouteMode.ROUTE_PC) "pc_worker" else "pi_bro"
-            BroLiveService.startWakeWord(
-                context = context,
-                baseHttpUrl = baseHttp,
-                token = config.pcAgentToken,
-                sessionId = config.sessionId,
-                targetAgent = targetAg
-            )
-        }
     }
 
     LaunchedEffect(wsConnected) {
