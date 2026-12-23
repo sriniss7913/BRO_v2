@@ -368,7 +368,7 @@ class BroWakeWordEngine(context: Context) {
 
     fun stop() {
         running.set(false)
-        runCatching { listenThread?.join(500) }
+        runCatching { listenThread?.join(1500) }
         listenThread = null
     }
 }

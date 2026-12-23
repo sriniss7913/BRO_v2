@@ -88,7 +88,11 @@ class BroLiveService : Service() {
                 lastToken = token
                 lastSessionId = sessionId
                 lastTargetAgent = targetAgent
+                val wasWakeActive = _isWakeListening.value || wakeEngine != null
                 stopWakeListening()
+                if (wasWakeActive) {
+                    runCatching { Thread.sleep(180L) }
+                }
                 startSession(baseHttpUrl, token, sessionId, targetAgent)
             }
         }
@@ -103,7 +107,7 @@ class BroLiveService : Service() {
     ) {
         acquireWakeLock()
         _isRunning.value = true
-        _statusText.value = "Connecting to B.R.O. Live AEC Beta ($targetAgent)..."
+        _statusText.value = "Connecting to B.R.O. Live ($targetAgent)..."
         updateNotification("Connecting ($targetAgent)...")
 
         engine?.stop()
@@ -113,7 +117,7 @@ class BroLiveService : Service() {
             eng.isConnected.collect { conn ->
                 _isConnected.value = conn
                 if (conn && !_isModelSpeaking.value) {
-                    updateNotification("Listening (AEC Beta) — tap Stop to end")
+                    updateNotification("Listening (B.R.O. Live) — tap Stop to end")
                 }
             }
         }
@@ -123,7 +127,7 @@ class BroLiveService : Service() {
                 if (_isConnected.value) {
                     updateNotification(
                         if (speaking) "Speaking (speak anytime to barge in)"
-                        else "Listening (AEC Beta) — tap Stop to end"
+                        else "Listening (B.R.O. Live) — tap Stop to end"
                     )
                 }
             }
@@ -137,8 +141,7 @@ class BroLiveService : Service() {
             token = token,
             sessionId = sessionId,
             onReady = { model ->
-                playWakeChime(readyPip = true)
-                _statusText.value = "B.R.O. Live AEC Beta active ($model). Works even when locked."
+                _statusText.value = "B.R.O. Live active ($model). Works even when locked."
                 updateNotification("Listening ($model) — tap Stop to end")
             },
             onTranscript = { role, tx ->

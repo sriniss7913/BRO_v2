@@ -1360,7 +1360,7 @@ fun LiveBridgeScreen(
                                 broLiveSpeaking -> "B.R.O. Live (Speaking)"
                                 broLiveConnected -> "B.R.O. Live (Listening)"
                                 broLiveEnabled -> "B.R.O. Live (Connecting)"
-                                else -> "B.R.O. Live · AEC Beta"
+                                else -> "B.R.O. Live"
                             }
                             Text(labelText, fontSize = 11.sp)
                         }
