@@ -249,9 +249,9 @@ class BroWakeWordEngine(context: Context) {
             var recorder: AudioRecord? = null
             try {
                 val kwPath = prepareKeywordsFile(phrase)
-                val encPath = ensureKwsAsset("kws/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx")
+                val encPath = ensureKwsAsset("kws/encoder-epoch-12-avg-2-chunk-16-left-64.onnx")
                 val decPath = ensureKwsAsset("kws/decoder-epoch-12-avg-2-chunk-16-left-64.onnx")
-                val joinPath = ensureKwsAsset("kws/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx")
+                val joinPath = ensureKwsAsset("kws/joiner-epoch-12-avg-2-chunk-16-left-64.onnx")
                 val tokPath = ensureKwsAsset("kws/tokens.txt")
                 val cfg = KeywordSpotterConfig(
                     featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),

@@ -170,17 +170,6 @@ class BroLiveService : Service() {
     private fun startWakeListening() {
         val cfg = BridgeConfig(applicationContext)
         if (!cfg.wakeWordEnabled || _isRunning.value) return
-        // Guard against native SIGABRT in bundled sherpa-onnx 2.0.4 + chunk-16.int8.onnx (/downsample/Reshape_1 mismatch: 17 vs 8x2)
-        Log.w(TAG, "KWS wake word disabled temporarily: bundled encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx triggers Ort::Exception Reshape_1 on sherpa-onnx 2.0.4")
-        _isWakeListening.value = false
-        _statusText.value = "Wake word paused (KWS model mismatch — update model to re-enable)"
-        releaseWakeLock()
-        return
-    }
-
-    private fun startWakeListeningLegacyDisabled() {
-        val cfg = BridgeConfig(applicationContext)
-        if (!cfg.wakeWordEnabled || _isRunning.value) return
         val phrase = cfg.wakeWordPhrase
         val vp = if (cfg.wakeWordVoiceMatchEnabled) {
             BroWakeWordEngine.parseVoiceprint(cfg.wakeWordVoiceprint)
