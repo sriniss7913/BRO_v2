@@ -32,7 +32,7 @@ class BroWakeWordEngine(context: Context) {
         private const val CHUNK_SAMPLES = 1600 // 100 ms
         private const val RING_SAMPLES = SAMPLE_RATE * 2 // 2 s rolling buffer
         private const val VOICEPRINT_BANDS = 16
-        private const val VOICEPRINT_MIN_COSINE = 0.78f
+        private const val VOICEPRINT_MIN_COSINE = 0.62f
 
         fun encodePhraseToBpeTokens(phrase: String, vocab: Set<String>): String {
             val words = phrase.trim().uppercase()
@@ -228,10 +228,19 @@ class BroWakeWordEngine(context: Context) {
 
     private fun prepareKeywordsFile(phrase: String): String {
         val vocab = loadVocab()
-        val encoded = encodePhraseToBpeTokens(phrase, vocab)
+        val primary = encodePhraseToBpeTokens(phrase, vocab)
+        val variants = linkedSetOf(primary)
+        val upper = phrase.trim().uppercase()
+        if (upper.contains("BRO")) {
+            variants.add(encodePhraseToBpeTokens("HEY BRO", vocab))
+            variants.add(encodePhraseToBpeTokens("HI BRO", vocab))
+            variants.add(encodePhraseToBpeTokens("BRO", vocab))
+            val spelled = listOf("▁HE", "Y", "▁B", "R", "O")
+            if (spelled.all { vocab.contains(it) }) variants.add(spelled.joinToString(" "))
+        }
         val outFile = File(appContext.filesDir, "bro_kws_keywords.txt")
-        outFile.writeText("$encoded\n", Charsets.UTF_8)
-        Log.i(TAG, "Prepared custom wake word '$phrase' -> '$encoded' (${outFile.absolutePath})")
+        outFile.writeText(variants.joinToString("\n") + "\n", Charsets.UTF_8)
+        Log.i(TAG, "Prepared custom wake word '$phrase' (${variants.size} variants) -> '${variants.joinToString(" | ")}'")
         return outFile.absolutePath
     }
 
@@ -267,9 +276,9 @@ class BroWakeWordEngine(context: Context) {
                     ),
                     maxActivePaths = 4,
                     keywordsFile = kwPath,
-                    keywordsScore = 2.0f,
-                    keywordsThreshold = 0.15f,
-                    numTrailingBlanks = 2
+                    keywordsScore = 2.8f,
+                    keywordsThreshold = 0.08f,
+                    numTrailingBlanks = 1
                 )
                 // Pass null AssetManager so sherpa-onnx reads all paths (including keywordsFile) from filesDir
                 val kws = KeywordSpotter(null, cfg).also { spotter = it }

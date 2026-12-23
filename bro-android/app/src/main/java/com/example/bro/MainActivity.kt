@@ -97,6 +97,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleVoiceAssistIntent(intent)
 
         val prefs = getSharedPreferences("bro_prefs", Context.MODE_PRIVATE)
         com.example.bro.util.ExecutionLogger.init(applicationContext)
@@ -136,6 +137,27 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         cancelReminderIfPresent(intent)
         handleShareIntent(intent)
+        handleVoiceAssistIntent(intent)
+    }
+
+    private fun handleVoiceAssistIntent(intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action != Intent.ACTION_ASSIST && action != Intent.ACTION_VOICE_COMMAND) return
+        val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
+            this,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!hasMic) return
+        val cfg = com.example.bro.bridge.BridgeConfig(applicationContext)
+        val baseHttp = if (cfg.routeMode == com.example.bro.bridge.BridgeRouteMode.ROUTE_PC) cfg.pcUrl else cfg.piUrl
+        val targetAg = if (cfg.routeMode == com.example.bro.bridge.BridgeRouteMode.ROUTE_PC) "pc_worker" else "pi_bro"
+        com.example.bro.bridge.BroLiveService.start(
+            context = applicationContext,
+            baseHttpUrl = baseHttp,
+            token = cfg.pcAgentToken,
+            sessionId = cfg.sessionId,
+            targetAgent = targetAg
+        )
     }
 
     override fun onStart() {

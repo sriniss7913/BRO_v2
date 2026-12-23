@@ -137,6 +137,7 @@ class BroLiveService : Service() {
             token = token,
             sessionId = sessionId,
             onReady = { model ->
+                playWakeChime(readyPip = true)
                 _statusText.value = "B.R.O. Live AEC Beta active ($model). Works even when locked."
                 updateNotification("Listening ($model) — tap Stop to end")
             },
@@ -184,6 +185,7 @@ class BroLiveService : Service() {
             enrolledVoiceprint = vp,
             onDetected = { kw, sim ->
                 Log.i(TAG, "Wake word detected: '$kw' sim=$sim -> launching B.R.O. Live")
+                playWakeChime(readyPip = false)
                 _isWakeListening.value = false
                 if (lastBaseUrl.isNotBlank()) {
                     startSession(lastBaseUrl, lastToken, lastSessionId, lastTargetAgent)
@@ -202,6 +204,17 @@ class BroLiveService : Service() {
         runCatching { wakeEngine?.stop() }
         wakeEngine = null
         _isWakeListening.value = false
+    }
+
+    private fun playWakeChime(readyPip: Boolean) {
+        runCatching {
+            val tg = android.media.ToneGenerator(android.media.AudioManager.STREAM_NOTIFICATION, 85)
+            val tone = if (readyPip) android.media.ToneGenerator.TONE_PROP_ACK else android.media.ToneGenerator.TONE_PROP_BEEP
+            tg.startTone(tone, if (readyPip) 85 else 120)
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                runCatching { tg.release() }
+            }, 300L)
+        }
     }
 
     private fun stopSession(speakConfirm: Boolean, notifyStatus: String, resumeWakeIfEnabled: Boolean) {
