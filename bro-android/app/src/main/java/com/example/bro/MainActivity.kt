@@ -148,16 +148,7 @@ class MainActivity : ComponentActivity() {
             android.Manifest.permission.RECORD_AUDIO
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         if (!hasMic) return
-        val cfg = com.example.bro.bridge.BridgeConfig(applicationContext)
-        val baseHttp = if (cfg.routeMode == com.example.bro.bridge.BridgeRouteMode.ROUTE_PC) cfg.pcUrl else cfg.piUrl
-        val targetAg = if (cfg.routeMode == com.example.bro.bridge.BridgeRouteMode.ROUTE_PC) "pc_worker" else "pi_bro"
-        com.example.bro.bridge.BroLiveService.start(
-            context = applicationContext,
-            baseHttpUrl = baseHttp,
-            token = cfg.pcAgentToken,
-            sessionId = cfg.sessionId,
-            targetAgent = targetAg
-        )
+        com.example.bro.bridge.LiveConvService.start(applicationContext)
     }
 
     override fun onStart() {

@@ -305,10 +305,9 @@ class OverlayService : Service() {
             applyDockVisual(flat = false, onRight = dockedOnRight)
             return
         }
-        if (com.example.bro.bridge.BroLiveService.isRunning.value) {
-            com.example.bro.bridge.BroLiveService.stop(this)
-            setBubbleActiveVisual(false)
-            setStatusPill(null)
+        if (com.example.bro.bridge.LiveConvService.isRunning.value) {
+            com.example.bro.bridge.LiveConvService.bargeIn(this)
+            setStatusPill("BRO listening...", autoHideMs = 2000L)
             return
         }
         val hasMic = androidx.core.content.ContextCompat.checkSelfPermission(
@@ -323,17 +322,9 @@ class OverlayService : Service() {
         speech.stopVadLoop()
         speech.cancelListening()
         speech.stopSpeaking()
-        val targetBase = if (config.routeMode == com.example.bro.bridge.BridgeRouteMode.ROUTE_PC) config.pcUrl else config.piUrl
-        val targetAgent = if (config.routeMode == com.example.bro.bridge.BridgeRouteMode.ROUTE_PC) "pc_worker" else "pi_bro"
         setBubbleActiveVisual(true)
-        setStatusPill("Connecting B.R.O. Live...")
-        com.example.bro.bridge.BroLiveService.start(
-            context = this,
-            baseHttpUrl = targetBase,
-            token = config.pcAgentToken,
-            sessionId = config.sessionId,
-            targetAgent = targetAgent
-        )
+        setStatusPill("BRO active (DeepSeek)")
+        com.example.bro.bridge.LiveConvService.start(this)
     }
 
     private fun dispatchVoiceQuery(text: String) {

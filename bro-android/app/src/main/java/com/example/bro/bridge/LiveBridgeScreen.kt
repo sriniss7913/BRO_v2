@@ -1329,21 +1329,14 @@ fun LiveBridgeScreen(
                         onClick = {
                             liveConvEnabled = !liveConvEnabled
                             config.liveConversationLoop = liveConvEnabled
-                            if (!liveConvEnabled && !vadModeEnabled) liveSessionActive = false
-                        },
-                        label = { Text("Live Conv", fontSize = 11.sp) }
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    FilterChip(
-                        selected = geminiLiveEnabled,
-                        onClick = {
-                            if (geminiLiveEnabled) {
-                                exitGeminiLiveMode(speakConfirm = true)
+                            if (liveConvEnabled) {
+                                LiveConvService.start(context)
                             } else {
-                                enterGeminiLiveMode()
+                                LiveConvService.stop(context)
+                                if (!vadModeEnabled) liveSessionActive = false
                             }
                         },
-                        label = { Text("Gemini Live", fontSize = 11.sp) }
+                        label = { Text("BRO", fontSize = 11.sp, fontWeight = FontWeight.Bold) }
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     FilterChip(
@@ -1357,10 +1350,10 @@ fun LiveBridgeScreen(
                         },
                         label = {
                             val labelText = when {
-                                broLiveSpeaking -> "B.R.O. Live (Speaking)"
-                                broLiveConnected -> "B.R.O. Live (Listening)"
-                                broLiveEnabled -> "B.R.O. Live (Connecting)"
-                                else -> "B.R.O. Live"
+                                broLiveSpeaking -> "Gemini Live (Speaking)"
+                                broLiveConnected -> "Gemini Live (Listening)"
+                                broLiveEnabled -> "Gemini Live (Connecting)"
+                                else -> "Gemini Live ($)"
                             }
                             Text(labelText, fontSize = 11.sp)
                         }
