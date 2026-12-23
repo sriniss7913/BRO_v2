@@ -55,6 +55,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -142,6 +143,17 @@ fun ChatScreen(
         AccessibilityWatchdog.ensureAccessibilityEnabled(context)
         wsClient.connect()
         refreshSessionsAndBrain()
+        if (config.wakeWordEnabled) {
+            val baseHttp = if (config.routeMode == BridgeRouteMode.ROUTE_PC) config.pcUrl else config.piUrl
+            val targetAg = if (config.routeMode == BridgeRouteMode.ROUTE_PC) "pc_worker" else "pi_bro"
+            BroLiveService.startWakeWord(
+                context = context,
+                baseHttpUrl = baseHttp,
+                token = config.pcAgentToken,
+                sessionId = config.sessionId,
+                targetAgent = targetAg
+            )
+        }
     }
 
     LaunchedEffect(wsConnected) {
@@ -551,41 +563,48 @@ fun RichMarkdownContent(
         segments.forEach { (isCode, lang, body) ->
             if (isCode) {
                 Surface(
-                    color = Color(0xFF060B14),
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(0.5.dp, Color(0x4400E5FF)),
+                    color = Color(0xFF0D1117),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(0.6.dp, Color(0xFF30363D)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 4.dp)
+                        .padding(vertical = 6.dp)
                 ) {
-                    Column(modifier = Modifier.padding(8.dp)) {
+                    Column {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF161B22))
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = lang.ifBlank { "code" },
-                                color = JarvisCyan,
-                                fontSize = 10.sp,
+                                color = Color(0xFF8B949E),
+                                fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace
                             )
                             Text(
                                 text = "Copy",
-                                color = JarvisCyan,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF58A6FF),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
                                 modifier = Modifier.clickable {
                                     clipboard.setText(AnnotatedString(body.trimEnd()))
                                 }
                             )
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        Box(
+                            modifier = Modifier
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
                             Text(
                                 text = body.trimEnd(),
-                                color = Color(0xFFE2E8F0),
-                                fontSize = 11.sp,
+                                color = Color(0xFFE6EDF3),
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
                                 fontFamily = FontFamily.Monospace
                             )
                         }
@@ -593,58 +612,126 @@ fun RichMarkdownContent(
                 }
             } else if (body.isNotBlank()) {
                 val uriHandler = LocalUriHandler.current
-                val linkPattern = remember { Regex("""\[([^\]]+)\]\((https?://[^)\s]+)\)|(https?://[^\s)]+)""") }
-                val annotated = remember(body) {
-                    val trimmed = body.trim()
-                    buildAnnotatedString {
-                        var cursor = 0
-                        for (m in linkPattern.findAll(trimmed)) {
-                            if (m.range.first > cursor) {
-                                append(trimmed.substring(cursor, m.range.first))
-                            }
-                            val mdLabel = m.groupValues[1]
-                            val mdUrl = m.groupValues[2]
-                            val bareUrl = m.groupValues[3]
-                            val targetUrl = mdUrl.ifBlank { bareUrl }
-                            val displayLabel = if (mdLabel.isNotBlank()) {
-                                mdLabel
-                            } else {
-                                runCatching { android.net.Uri.parse(bareUrl).host?.removePrefix("www.") ?: "link" }
-                                    .getOrDefault("link")
-                            }
-                            val start = length
-                            append(displayLabel)
-                            addStyle(
-                                style = SpanStyle(
-                                    color = JarvisCyan,
-                                    fontWeight = FontWeight.SemiBold,
-                                    textDecoration = TextDecoration.Underline
+                val lines = remember(body) { body.replace("\r\n", "\n").lines() }
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    lines.forEach { rawLine ->
+                        val trimmed = rawLine.trim()
+                        if (trimmed.isEmpty()) {
+                            Spacer(modifier = Modifier.height(3.dp))
+                        } else if (trimmed == "---" || trimmed == "***" || trimmed == "___") {
+                            HorizontalDivider(
+                                color = Color(0xFF30363D),
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            )
+                        } else if (trimmed.startsWith("### ")) {
+                            MarkdownInlineLine(
+                                raw = trimmed.removePrefix("### ").trim(),
+                                baseStyle = TextStyle(
+                                    color = Color(0xFFF0F6FC),
+                                    fontSize = 15.sp,
+                                    lineHeight = 22.sp,
+                                    fontWeight = FontWeight.SemiBold
                                 ),
-                                start = start,
-                                end = length
+                                onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                                modifier = Modifier.padding(top = 6.dp, bottom = 1.dp)
                             )
-                            addStringAnnotation(
-                                tag = "URL",
-                                annotation = targetUrl,
-                                start = start,
-                                end = length
+                        } else if (trimmed.startsWith("## ")) {
+                            MarkdownInlineLine(
+                                raw = trimmed.removePrefix("## ").trim(),
+                                baseStyle = TextStyle(
+                                    color = Color(0xFFF0F6FC),
+                                    fontSize = 16.5.sp,
+                                    lineHeight = 24.sp,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                                modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
                             )
-                            cursor = m.range.last + 1
-                        }
-                        if (cursor < trimmed.length) {
-                            append(trimmed.substring(cursor))
+                        } else if (trimmed.startsWith("# ")) {
+                            MarkdownInlineLine(
+                                raw = trimmed.removePrefix("# ").trim(),
+                                baseStyle = TextStyle(
+                                    color = Color(0xFFFFFFFF),
+                                    fontSize = 18.sp,
+                                    lineHeight = 26.sp,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                                modifier = Modifier.padding(top = 8.dp, bottom = 3.dp)
+                            )
+                        } else if (
+                            trimmed.startsWith("- ") ||
+                            trimmed.startsWith("* ") ||
+                            trimmed.startsWith("• ")
+                        ) {
+                            val itemText = trimmed.substring(2).trim()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 6.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Text(
+                                    text = "•",
+                                    color = Color(0xFF7DD3FC),
+                                    fontSize = 14.5.sp,
+                                    lineHeight = 22.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(end = 8.dp)
+                                )
+                                MarkdownInlineLine(
+                                    raw = itemText,
+                                    baseStyle = TextStyle(
+                                        color = Color(0xFFE6EDF3),
+                                        fontSize = 14.5.sp,
+                                        lineHeight = 22.sp
+                                    ),
+                                    onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        } else if (Regex("""^\d+\.\s+""").containsMatchIn(trimmed)) {
+                            val numMatch = Regex("""^(\d+\.)\s+(.*)$""").find(trimmed)
+                            if (numMatch != null) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 4.dp),
+                                    verticalAlignment = Alignment.Top
+                                ) {
+                                    Text(
+                                        text = numMatch.groupValues[1],
+                                        color = Color(0xFF93C5FD),
+                                        fontSize = 14.sp,
+                                        lineHeight = 22.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(end = 7.dp)
+                                    )
+                                    MarkdownInlineLine(
+                                        raw = numMatch.groupValues[2].trim(),
+                                        baseStyle = TextStyle(
+                                            color = Color(0xFFE6EDF3),
+                                            fontSize = 14.5.sp,
+                                            lineHeight = 22.sp
+                                        ),
+                                        onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        } else {
+                            MarkdownInlineLine(
+                                raw = trimmed,
+                                baseStyle = TextStyle(
+                                    color = Color(0xFFE6EDF3),
+                                    fontSize = 14.5.sp,
+                                    lineHeight = 22.sp
+                                ),
+                                onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } }
+                            )
                         }
                     }
                 }
-                ClickableText(
-                    text = annotated,
-                    style = TextStyle(color = JarvisTextPrimary, fontSize = 14.sp),
-                    onClick = { offset ->
-                        annotated.getStringAnnotations(tag = "URL", start = offset, end = offset)
-                            .firstOrNull()
-                            ?.let { ann -> runCatching { uriHandler.openUri(ann.item) } }
-                    }
-                )
             }
         }
         Row(
@@ -677,4 +764,101 @@ fun RichMarkdownContent(
             )
         }
     }
+}
+
+@Composable
+private fun MarkdownInlineLine(
+    raw: String,
+    baseStyle: TextStyle,
+    onOpenUrl: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    // Matches: [label](url), bare https://..., **bold**, `code`, *italic*
+    val tokenRe = remember {
+        Regex("""\[([^\]]+)\]\((https?://[^)\s]+)\)|(https?://[^\s)]+)|\*\*(.+?)\*\*|`([^`]+)`|\*([^*\n]+)\*""")
+    }
+    val annotated = remember(raw) {
+        buildAnnotatedString {
+            var cursor = 0
+            for (m in tokenRe.findAll(raw)) {
+                if (m.range.first > cursor) {
+                    append(raw.substring(cursor, m.range.first))
+                }
+                when {
+                    m.groupValues[2].isNotEmpty() -> {
+                        val start = length
+                        append(m.groupValues[1])
+                        addStyle(
+                            SpanStyle(
+                                color = Color(0xFF58A6FF),
+                                fontWeight = FontWeight.SemiBold,
+                                textDecoration = TextDecoration.Underline
+                            ),
+                            start,
+                            length
+                        )
+                        addStringAnnotation("URL", m.groupValues[2], start, length)
+                    }
+                    m.groupValues[3].isNotEmpty() -> {
+                        val url = m.groupValues[3]
+                        val label = runCatching { android.net.Uri.parse(url).host?.removePrefix("www.") ?: "link" }.getOrDefault("link")
+                        val start = length
+                        append(label)
+                        addStyle(
+                            SpanStyle(
+                                color = Color(0xFF58A6FF),
+                                fontWeight = FontWeight.SemiBold,
+                                textDecoration = TextDecoration.Underline
+                            ),
+                            start,
+                            length
+                        )
+                        addStringAnnotation("URL", url, start, length)
+                    }
+                    m.groupValues[4].isNotEmpty() -> {
+                        val start = length
+                        append(m.groupValues[4])
+                        addStyle(
+                            SpanStyle(fontWeight = FontWeight.Bold, color = Color(0xFFFFFFFF)),
+                            start,
+                            length
+                        )
+                    }
+                    m.groupValues[5].isNotEmpty() -> {
+                        val start = length
+                        append(" ${m.groupValues[5]} ")
+                        addStyle(
+                            SpanStyle(
+                                fontFamily = FontFamily.Monospace,
+                                background = Color(0xFF1F2937),
+                                color = Color(0xFF7DD3FC),
+                                fontSize = 13.sp
+                            ),
+                            start,
+                            length
+                        )
+                    }
+                    m.groupValues[6].isNotEmpty() -> {
+                        val start = length
+                        append(m.groupValues[6])
+                        addStyle(SpanStyle(fontStyle = FontStyle.Italic), start, length)
+                    }
+                }
+                cursor = m.range.last + 1
+            }
+            if (cursor < raw.length) {
+                append(raw.substring(cursor))
+            }
+        }
+    }
+    ClickableText(
+        text = annotated,
+        style = baseStyle,
+        modifier = modifier,
+        onClick = { offset ->
+            annotated.getStringAnnotations(tag = "URL", start = offset, end = offset)
+                .firstOrNull()
+                ?.let { ann -> onOpenUrl(ann.item) }
+        }
+    )
 }

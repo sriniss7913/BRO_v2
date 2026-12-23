@@ -215,12 +215,23 @@ class BroWakeWordEngine(context: Context) {
         return set
     }
 
+    private fun ensureKwsAsset(assetPath: String): String {
+        val outFile = File(appContext.filesDir, assetPath)
+        if (!outFile.exists() || outFile.length() == 0L) {
+            outFile.parentFile?.mkdirs()
+            appContext.assets.open(assetPath).use { input ->
+                outFile.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+        return outFile.absolutePath
+    }
+
     private fun prepareKeywordsFile(phrase: String): String {
         val vocab = loadVocab()
         val encoded = encodePhraseToBpeTokens(phrase, vocab)
         val outFile = File(appContext.filesDir, "bro_kws_keywords.txt")
         outFile.writeText("$encoded\n", Charsets.UTF_8)
-        Log.i(TAG, "Prepared custom wake word '$phrase' -> '$encoded'")
+        Log.i(TAG, "Prepared custom wake word '$phrase' -> '$encoded' (${outFile.absolutePath})")
         return outFile.absolutePath
     }
 
@@ -238,25 +249,30 @@ class BroWakeWordEngine(context: Context) {
             var recorder: AudioRecord? = null
             try {
                 val kwPath = prepareKeywordsFile(phrase)
+                val encPath = ensureKwsAsset("kws/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx")
+                val decPath = ensureKwsAsset("kws/decoder-epoch-12-avg-2-chunk-16-left-64.onnx")
+                val joinPath = ensureKwsAsset("kws/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx")
+                val tokPath = ensureKwsAsset("kws/tokens.txt")
                 val cfg = KeywordSpotterConfig(
                     featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
                     modelConfig = OnlineModelConfig(
                         transducer = OnlineTransducerModelConfig(
-                            encoder = "kws/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
-                            decoder = "kws/decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
-                            joiner = "kws/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
+                            encoder = encPath,
+                            decoder = decPath,
+                            joiner = joinPath
                         ),
-                        tokens = "kws/tokens.txt",
+                        tokens = tokPath,
                         numThreads = 2,
                         provider = "cpu"
                     ),
                     maxActivePaths = 4,
                     keywordsFile = kwPath,
-                    keywordsScore = 1.5f,
-                    keywordsThreshold = 0.25f,
+                    keywordsScore = 2.0f,
+                    keywordsThreshold = 0.15f,
                     numTrailingBlanks = 2
                 )
-                val kws = KeywordSpotter(appContext.assets, cfg).also { spotter = it }
+                // Pass null AssetManager so sherpa-onnx reads all paths (including keywordsFile) from filesDir
+                val kws = KeywordSpotter(null, cfg).also { spotter = it }
                 val st = kws.createStream("").also { stream = it }
 
                 val minBuf = AudioRecord.getMinBufferSize(
