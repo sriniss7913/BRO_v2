@@ -88,19 +88,6 @@ def _upsert_plan_by_ext(
     return True
 
 
-def _is_holiday_calendar(ev: dict[str, Any]) -> bool:
-    """Skip public-holiday calendar entries (e.g. Google 'Holidays in India')."""
-    cal_id = str(ev.get("calendarId") or "").lower()
-    cal_name = str(ev.get("calendar") or "").lower()
-    if "holiday" in cal_id or "holiday" in cal_name:
-        return True
-    for tag in ev.get("alsoOn") or []:
-        t = str(tag).lower()
-        if "holiday" in t:
-            return True
-    return False
-
-
 def sync_calendar(conn: sqlite3.Connection) -> dict[str, int]:
     data = _extract_json_text(mcp_host.call_tool("google", "agenda", {"days": 7}))
     events: list[dict[str, Any]] = []
@@ -123,8 +110,6 @@ def sync_calendar(conn: sqlite3.Connection) -> dict[str, int]:
         else:
             ev_time = str(start or ev.get("start_time") or "")
         if not eid or not title:
-            continue
-        if _is_holiday_calendar(ev):
             continue
         if _upsert_plan_by_ext(
             conn,
