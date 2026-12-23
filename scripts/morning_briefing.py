@@ -17,6 +17,23 @@ from zoneinfo import ZoneInfo
 DB_PATH = Path("/home/tony/bro-pi/bro_state.db")
 IST = ZoneInfo("Asia/Kolkata")
 
+# Reuse the canonical agenda filter so notification ads (Swiggy/redBus/Amazon/BRO reminders)
+# never leak into the briefing, and overdue open agenda items are included.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+try:
+    from bro_state import AGENDA_SOURCES, is_agenda_item
+except Exception:  # pragma: no cover
+    AGENDA_SOURCES = {"user", "manual", "bro_agenda", "agenda", "calendar"}
+
+    def is_agenda_item(item: dict) -> bool:
+        src = str(item.get("source") or "").strip().lower()
+        status = str(item.get("status") or "").strip().lower()
+        if status in {"closed", "reminded", "reminder_scheduled", "cancelled", "canceled", "done", "expired"}:
+            return False
+        if src in {"com.example.bro", "bro_reminder", "bro_watch", "watch_job"}:
+            return False
+        return src in AGENDA_SOURCES or any(k in src for k in ("calendar", "outlook", "teams", "meeting", "event"))
+
 
 def _parse_ist(raw: str) -> datetime | None:
     raw = (raw or "").strip()
@@ -79,21 +96,24 @@ def build_briefing(db_path: Path | str = DB_PATH) -> dict:
     finally:
         conn.close()
 
-    agenda, reminders = [], []
+    agenda, reminders, overdue = [], [], []
     for r in rows:
         item = dict(r)
         dt = _parse_ist(item.get("event_time") or "")
-        if dt is None or dt.date() != today:
+        if dt is None:
             continue
         status = (item.get("status") or "").strip().lower()
         source = (item.get("source") or "").strip().lower()
         if source == "bro_reminder":
-            if status == "reminder_scheduled":
+            if status == "reminder_scheduled" and dt.date() == today:
                 reminders.append((dt, item.get("title") or "Reminder"))
             continue
-        if status in ("closed", "cancelled", "done"):
-            continue
-        agenda.append((dt, item.get("title") or "Plan"))
+        if dt.date() == today:
+            if not is_agenda_item(item):
+                continue
+            agenda.append((dt, item.get("title") or "Plan"))
+        elif dt.date() < today and status in ("open", "pending") and source in AGENDA_SOURCES and is_agenda_item(item):
+            overdue.append((dt, item.get("title") or "Plan", (today - dt.date()).days))
 
     y_spend = 0.0
     y_cats: dict[str, float] = {}
@@ -110,6 +130,10 @@ def build_briefing(db_path: Path | str = DB_PATH) -> dict:
         y_cats[c] = y_cats.get(c, 0.0) + amt
 
     lines = [f"Good morning Srini! {today.strftime('%A, %d %b %Y')}"]
+    if overdue:
+        lines.append(f"Overdue agenda ({len(overdue)}):")
+        for dt, title, days in overdue:
+            lines.append(f"  \u26a0\ufe0f Overdue ({days}d) {dt.strftime('%d %b %H:%M')} - {title}")
     if agenda:
         lines.append("Today's agenda:")
         for dt, title in agenda:
@@ -192,6 +216,7 @@ def build_briefing(db_path: Path | str = DB_PATH) -> dict:
         "date": today.strftime("%Y-%m-%d"),
         "as_of_ist": now.isoformat(),
         "agenda_count": len(agenda),
+        "overdue_count": len(overdue),
         "reminder_count": len(reminders),
         "yesterday_spend": round(y_spend, 2),
         "llm_cost_yesterday": round(llm_y, 4),
